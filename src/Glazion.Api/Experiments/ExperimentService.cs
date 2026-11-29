@@ -11,12 +11,12 @@ using Microsoft.Extensions.Options;
 namespace Glazion.Api.Experiments;
 
 /// <summary>
-/// Cup experiments (meeting 2026-11-02; docs/features/cup-experiments.md). An admin sets one up for a participant: a base, the
-/// cups, the tiles dipped after each change and up to five stages. The participant then works step by step: Start gives
+/// Cup experiments (meeting 2026-11-02; docs/cup-experiments.md). An admin sets one up for a participant: a base, the
+/// cups, the tiles dipped after each change and up to ten stages. The participant then works step by step: Start gives
 /// every cup the grams to add and its own recipe code, then they dip, weigh one cup and say so, and the next step opens
 /// at once. The dipped tiles become tile tasks already marked made, so they wait for the admin's check and then a photo.
 /// </summary>
-public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCodes, IOptions<IngestionOptions> ingestion, ILogger<ExperimentService> logger)
+public sealed partial class ExperimentService(GlazionDbContext db, LabCodeService labCodes, IOptions<IngestionOptions> ingestion, ILogger<ExperimentService> logger)
 {
     public const int MaxCups = 20;
 
@@ -25,7 +25,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     /// placeholder until the measured leftovers after stages 1, 2 and 3 replace it.
     /// </summary>
     public const double PlaceholderGramsPerTile = 5;
-    public const int MaxStages = 5;
+    public const int MaxStages = 10;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>A cup as stored in a step.</summary>
@@ -49,6 +49,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
 
     public async Task<ExperimentDto> CreateAsync(CreateExperimentRequest request, Guid adminId, CancellationToken cancellationToken)
     {
+        if (request.Blend is { } blend) return await CreateBlendAsync(request, blend, adminId, cancellationToken);
         var baseGlaze = await BaseAsync(request.BaseCode, cancellationToken);
         var participant = await ParticipantAsync(request.ParticipantUserId, cancellationToken);
         var cups = request.Cups ?? 10;
@@ -59,7 +60,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
         if (water < 0 || water > 100_000) throw ApiProblems.Validation("waterGrams", "Give the water per cup in grams, 0 or more.");
         var stages = Stages(request.Stages);
         CheckAmounts(stages, cups);
-        var name = string.IsNullOrWhiteSpace(request.Name) ? $"{baseGlaze.Code}: {string.Join(", ", stages.Select(s => s.Material))}" : request.Name.Trim();
+        var name = string.IsNullOrWhiteSpace(request.Name) ? $"{baseGlaze.Code}: {string.Join(", ", Materials(stages))}" : request.Name.Trim();
         if (name.Length > 180) throw ApiProblems.Validation("name", "Keep the name to 180 characters.");
 
         var now = DateTimeOffset.UtcNow;
@@ -78,9 +79,10 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     }
 
     /// <summary>The admin can change what hasn't started yet (meeting 2026-11-02): later stages, the tiles, the reserve, the name.</summary>
-    public async Task<ExperimentDto> UpdateAsync(Guid id, UpdateExperimentRequest request, CancellationToken cancellationToken)
+    public async Task<ExperimentDto> UpdateAsync(Guid id, UpdateExperimentRequest request, CancellationToken cancellationToken, Guid? adminId = null)
     {
         var experiment = await FindAsync(id, null, cancellationToken);
+        if (IsBlend(experiment) || request.Blend is not null) return await UpdateBlendAsync(experiment, request, adminId ?? experiment.CreatedBy, cancellationToken);
         if (request.Name is not null)
         {
             if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Trim().Length > 180) throw ApiProblems.Validation("name", "A name of at most 180 characters is required.");
@@ -144,7 +146,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
         if (participantUserId is { } userId) query = query.Where(x => x.ParticipantUserId == userId);
         if (!string.IsNullOrWhiteSpace(baseCode))
         {
-            var code = baseCode.Trim().ToUpperInvariant();
+            var code = LabCode.BaseKey(baseCode);
             query = query.Where(x => x.BaseGlaze.Code == code);
         }
         var ids = await query.OrderByDescending(x => x.CreatedAt).Select(x => x.Id).Take(200).ToListAsync(cancellationToken);
@@ -162,6 +164,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     public async Task<ExperimentDto> StartStepAsync(Guid id, Guid userId, bool isAdmin, CancellationToken cancellationToken)
     {
         var experiment = await FindAsync(id, isAdmin ? null : userId, cancellationToken);
+        RequireLine(experiment);
         if (experiment.Steps.Any(s => s.Kind == "mix" && s.DippedAt is null)) return await GetAsync(id, null, cancellationToken);
         var stages = StagesOf(experiment);
         var next = NextStep(experiment, stages) ?? throw ApiProblems.Conflict("experiment_finished", "Every step of this experiment is done.");
@@ -180,7 +183,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
             var add = ExperimentMath.GramsToAdd(cup, next.Material, target);
             ExperimentMath.Add(cup, next.Material, add);
             var composition = cup.Percentages();
-            var rows = stages.Select(s => s.Material).Where(m => composition.TryGetValue(m, out var p) && p > 0)
+            var rows = Materials(stages).Where(m => composition.TryGetValue(m, out var p) && p > 0)
                 .Select(m => new MaterialRow(m, (decimal)ExperimentMath.Round(composition[m]), "%")).ToList();
             var name = $"B{baseGlaze.BaseNumber} + {(rows.Count == 0 ? "nothing added" : string.Join(" + ", rows.Select(r => $"{Percent((double)r.Amount)}% {r.RawName}")))}";
             inputs.Add(new VariationInput(name, $"{experiment.Name}: cup {cup.Number}, stage {next.StageIndex + 1}.", rows));
@@ -209,6 +212,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     public async Task<ExperimentDto> CancelStepAsync(Guid id, Guid userId, bool isAdmin, CancellationToken cancellationToken)
     {
         var experiment = await FindAsync(id, isAdmin ? null : userId, cancellationToken);
+        RequireLine(experiment);
         var open = experiment.Steps.SingleOrDefault(s => s.Kind == "mix" && s.DippedAt is null) ?? throw ApiProblems.Conflict("no_open_step", "No step is waiting to be dipped.");
         var cups = CupsOf(experiment);
         var now = DateTimeOffset.UtcNow;
@@ -236,6 +240,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     public async Task<ExperimentDto> DippedAsync(Guid id, DippedRequest request, Guid userId, bool isAdmin, CancellationToken cancellationToken)
     {
         var experiment = await FindAsync(id, isAdmin ? null : userId, cancellationToken);
+        RequireLine(experiment);
         var open = experiment.Steps.SingleOrDefault(s => s.Kind == "mix" && s.DippedAt is null) ?? throw ApiProblems.Conflict("no_open_step", "Start the step first: add the materials, then dip.");
         var stepCups = JsonSerializer.Deserialize<List<StepCup>>(open.CupsJson, Json) ?? [];
         StepCup? weighed = null;
@@ -299,6 +304,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     public async Task<ExperimentDto> RefillAsync(Guid id, int cupNumber, RefillRequest request, Guid userId, bool isAdmin, CancellationToken cancellationToken)
     {
         var experiment = await FindAsync(id, isAdmin ? null : userId, cancellationToken);
+        RequireLine(experiment);
         if (experiment.Steps.Any(s => s.Kind == "mix" && s.DippedAt is null))
             throw ApiProblems.Conflict("step_open", "Finish the open step first (dip and weigh), then add fresh glaze.");
         if (!(request.DryGrams > 0)) throw ApiProblems.Validation("dryGrams", "Give the fresh dry glaze in grams, above 0.");
@@ -329,6 +335,20 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     {
         var e = await db.Experiments.AsNoTracking().Include(x => x.BaseGlaze).Include(x => x.Participant).Include(x => x.Steps)
             .SingleOrDefaultAsync(x => x.Id == id && (viewer == null || (x.ParticipantUserId == viewer && x.DeletedAt == null)), cancellationToken) ?? throw NotFound();
+        var clayBodyList = JsonSerializer.Deserialize<List<string>>(e.ClayBodiesJson, Json) ?? [];
+        if (IsBlend(e))
+        {
+            var blend = await BlendDtoAsync(e, cancellationToken);
+            // Progress counts every cup at every stage; recipes the distinct ones (a reused mix counts once).
+            var stagesMixed = blend.Mixed + (blend.Stages ?? []).Sum(st => st.Mixed);
+            var stepsTotal = blend.Cups.Count * (1 + (blend.Stages?.Count ?? 0));
+            var recipeIds = blend.Cups.SelectMany(c => new[] { c.RecipeId }.Concat((c.Stages ?? []).Select(st => st.RecipeId))).Where(x => x != null).Distinct().Count();
+            var tilesMade = stagesMixed * clayBodyList.Distinct().Count();
+            return new ExperimentDto(e.Id, e.Name, e.BaseGlaze.Code, e.BaseGlaze.Name, e.ParticipantUserId, e.Participant.Username,
+                string.IsNullOrWhiteSpace(e.Participant.DisplayName) ? null : e.Participant.DisplayName, e.Participant.ParticipantCode, e.CupCount, e.DryGrams, e.WaterGrams,
+                e.TilesPerStep, clayBodyList, e.MinReserveGrams, [], [], null, [], new ExperimentProgressDto(stagesMixed, stepsTotal, recipeIds, tilesMade),
+                stagesMixed == stepsTotal, e.CreatedAt, e.UpdatedAt, e.DeletedAt, e.Kind, blend);
+        }
         var stages = StagesOf(e);
         var cups = CupsOf(e);
         var plan = ExperimentMath.Plan(stages);
@@ -341,7 +361,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
         var stageDtos = stages.Select((s, i) => new ExperimentStageDto(i, i + 1, s.Material, s.Mode, s.Start, s.Step, 1,
             s.Constant, Summary(s, e.CupCount), 1, done.Count(d => d.StageIndex == i), mixes.All(m => m.StageIndex != i))).ToList();
         var cupDtos = cups.Select(c => new ExperimentCupDto(c.Number, Grams(c.Dry), Grams(c.Water), Grams(c.Wet),
-            stages.Select(s => s.Material).Where(c.Additives.ContainsKey).Select(m => new CupMaterialDto(m, Grams(c.Additives[m]), ExperimentMath.Round(c.Percentages()[m]))).ToList(), c.NeedsGlaze)).ToList();
+            Materials(stages).Where(c.Additives.ContainsKey).Select(m => new CupMaterialDto(m, Grams(c.Additives[m]), ExperimentMath.Round(c.Percentages()[m]))).ToList(), c.NeedsGlaze)).ToList();
 
         ExperimentStepDto? current = null;
         if (mixes.FirstOrDefault(s => s.DippedAt is null) is { } open) current = StepDto(open, stages, actors);
@@ -380,6 +400,41 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
             s.WeighedGrams, s.Retention, actors.GetValueOrDefault(s.ActorUserId));
     }
 
+    /// <summary>
+    /// Changes to a blend: its name, tiles and clay bodies at any time; who mixes it, the glaze per cup and its design
+    /// (materials, total %, size: new recipe codes) until its first cup is mixed. It has no stages or cup count of its own.
+    /// </summary>
+    private async Task<ExperimentDto> UpdateBlendAsync(Experiment experiment, UpdateExperimentRequest request, Guid adminId, CancellationToken cancellationToken)
+    {
+        RequireBlend(experiment);
+        if (request.Stages is not null) throw ApiProblems.Validation("stages", "A blend has no colorant stages; change its blend instead.");
+        if (request.Cups is not null) throw ApiProblems.Validation("cups", "A blend's cups follow its size; change its blend instead.");
+        if (request.Name is not null)
+        {
+            if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Trim().Length > 180) throw ApiProblems.Validation("name", "A name of at most 180 characters is required.");
+            experiment.Name = request.Name.Trim();
+        }
+        if (request.TilesPerStep is not null) experiment.TilesPerStep = TilesPerStep(request.TilesPerStep);
+        if (request.ClayBodies is not null) experiment.ClayBodiesJson = JsonSerializer.Serialize(ClayBodies(request.ClayBodies), Json);
+        var started = BlendOf(experiment).Cups.Any(c => c.Steps.Any(st => st.MixedAt is not null));
+        var dry = request.DryGrams ?? experiment.DryGrams;
+        var water = request.WaterGrams ?? experiment.WaterGrams;
+        var participantId = request.ParticipantUserId ?? experiment.ParticipantUserId;
+        if (dry != experiment.DryGrams || water != experiment.WaterGrams || participantId != experiment.ParticipantUserId)
+        {
+            if (started) throw ApiProblems.Conflict("blend_started", "Cups of this blend are already mixed, so the glaze per cup and who mixes it stay as they are.");
+            if (dry <= 0 || dry > 100_000) throw ApiProblems.Validation("dryGrams", "Give the dry glaze per cup in grams, above 0.");
+            if (water < 0 || water > 100_000) throw ApiProblems.Validation("waterGrams", "Give the water per cup in grams, 0 or more.");
+            if (participantId != experiment.ParticipantUserId) experiment.ParticipantUserId = (await ParticipantAsync(participantId, cancellationToken)).Id;
+            experiment.DryGrams = dry;
+            experiment.WaterGrams = water;
+        }
+        if (request.Blend is { } blend) await ReplaceBlendAsync(experiment, blend, adminId, cancellationToken);
+        experiment.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(cancellationToken);
+        return await GetAsync(experiment.Id, null, cancellationToken);
+    }
+
     // ---- helpers ----
 
     /// <summary>The first step in the plan not yet started.</summary>
@@ -412,6 +467,12 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     private static bool SameExceptLevels(ExperimentStage a, ExperimentStage b) =>
         string.Equals(a.Material, b.Material, StringComparison.OrdinalIgnoreCase) && a.Mode == b.Mode && a.Start == b.Start && a.Step == b.Step && a.Constant == b.Constant;
 
+    /// <summary>
+    /// Each material once, in the order the stages first add it. A colorant can go in again at a later stage (meeting
+    /// 2026-11-13): the cup holds one amount of it, so a recipe lists it once.
+    /// </summary>
+    private static IEnumerable<string> Materials(IReadOnlyList<ExperimentStage> stages) => stages.Select(s => s.Material).Distinct(StringComparer.OrdinalIgnoreCase);
+
     private static List<ExperimentStage> StagesOf(Experiment e) => JsonSerializer.Deserialize<List<ExperimentStage>>(e.StagesJson, Json) ?? [];
 
     private static List<ExperimentCup> CupsOf(Experiment e) =>
@@ -424,7 +485,7 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
     private async Task<BaseGlaze> BaseAsync(string? code, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(code)) throw ApiProblems.Validation("baseCode", "Choose the base glaze the cups are made of.");
-        var normalized = code.Trim().ToUpperInvariant();
+        var normalized = LabCode.BaseKey(code);
         return await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == normalized && x.DeletedAt == null, cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
     }
@@ -449,8 +510,6 @@ public sealed class ExperimentService(GlazionDbContext db, LabCodeService labCod
             var field = $"stages[{i}]";
             var material = s.Material?.Trim();
             if (string.IsNullOrEmpty(material) || material.Length > 255) throw ApiProblems.Validation(field, $"Stage {i + 1}: choose the material.");
-            if (stages.Any(x => string.Equals(x.Material, material, StringComparison.OrdinalIgnoreCase)))
-                throw ApiProblems.Validation(field, $"{material} is in two stages. Give each stage its own material.");
             var mode = s.Mode?.Trim().ToLowerInvariant() ?? ExperimentMath.Variable;
             if (mode is not (ExperimentMath.Variable or ExperimentMath.Constant)) throw ApiProblems.Validation(field, $"Stage {i + 1}: mode is variable or constant.");
             var start = s.Start ?? 0;

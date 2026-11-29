@@ -29,12 +29,12 @@ public sealed class RecipeLibraryTests
         public BaseGlaze P01B1 { get; private set; } = null!;
         public RecipeLibraryService Service => new(Db, new FakeStorage());
 
-        /// <summary>Base P01-B1 with variations 001 (two photos), 002 (none) and 003 (retired), plus an uncoded admin recipe.</summary>
+        /// <summary>Base P1-B1 with variations 001 (two photos), 002 (none) and 003 (retired), plus an uncoded admin recipe.</summary>
         public async Task InitAsync()
         {
-            P01B1 = new BaseGlaze { Id = Guid.CreateVersion7(), OwnerUserId = Guid.NewGuid(), ParticipantCode = "P01", BaseNumber = 1, Code = "P01-B1", Name = "Stain Spectrum ∆6 base", FormulationJson = Base };
+            P01B1 = new BaseGlaze { Id = Guid.CreateVersion7(), OwnerUserId = Guid.NewGuid(), ParticipantCode = "P1", BaseNumber = 1, Code = "P1-B1", Name = "Stain Spectrum ∆6 base", FormulationJson = Base };
             Db.BaseGlazes.Add(P01B1);
-            Db.BaseGlazes.Add(new BaseGlaze { Id = Guid.CreateVersion7(), OwnerUserId = Guid.NewGuid(), ParticipantCode = "A03", BaseNumber = 2, Code = "A03-B2", Name = "Celadon base", FormulationJson = "[]" });
+            Db.BaseGlazes.Add(new BaseGlaze { Id = Guid.CreateVersion7(), OwnerUserId = Guid.NewGuid(), ParticipantCode = "A3", BaseNumber = 2, Code = "A3-B2", Name = "Celadon base", FormulationJson = "[]" });
             Variation(1, "6001 Alpine Rose 2.5% ∆6", "Mason Stain 6001", 2.5m, full: true);
             Variation(2, "6001 Alpine Rose 5% ∆6", "Mason Stain 6001", 5m, full: false);
             Variation(3, "6002 retired", "Mason Stain 6002", 2.5m, full: true).IsActive = false;
@@ -47,8 +47,8 @@ public sealed class RecipeLibraryTests
             var additions = $$"""[{"rawName":"{{stain}}","amount":{{amount}},"unit":"%"}]""";
             var recipe = new Recipe
             {
-                Id = Guid.CreateVersion7(), Name = name, BaseGlazeId = P01B1.Id, RecipeNumber = number, Code = $"P01-B1-{number:000}", AdditionsJson = additions,
-                RecipeJson = full ? $$"""{"full":[{"rawName":"Minspar 200","amount":16,"unit":"%"},{"rawName":"Silica","amount":84,"unit":"%"},{"rawName":"{{stain}}","amount":{{amount}},"unit":"%"}],"baseCode":"P01-B1"}""" : "{}"
+                Id = Guid.CreateVersion7(), Name = name, BaseGlazeId = P01B1.Id, RecipeNumber = number, Code = $"P1-B1-{number}", AdditionsJson = additions,
+                RecipeJson = full ? $$"""{"full":[{"rawName":"Minspar 200","amount":16,"unit":"%"},{"rawName":"Silica","amount":84,"unit":"%"},{"rawName":"{{stain}}","amount":{{amount}},"unit":"%"}],"baseCode":"P1-B1"}""" : "{}"
             };
             Db.Recipes.Add(recipe);
             return recipe;
@@ -74,7 +74,7 @@ public sealed class RecipeLibraryTests
     public async Task A_recipe_opens_with_its_full_materials_base_chemistry_and_approved_photos()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var recipe = await f.Db.Recipes.SingleAsync(x => x.Code == "P01-B1-001");
+        var recipe = await f.Db.Recipes.SingleAsync(x => x.Code == "P1-B1-1");
         var oxidation = f.Photo(recipe, ApprovalStatus.Approved, QualityStatus.Passed, verified: false, "oxidation");
         var reduction = f.Photo(recipe, ApprovalStatus.Approved, QualityStatus.NeedsReview, verified: true, "reduction");
         f.Photo(recipe, ApprovalStatus.Pending, QualityStatus.Passed, verified: true, "oxidation");
@@ -85,16 +85,16 @@ public sealed class RecipeLibraryTests
 
         var detail = await f.Service.GetRecipeByCodeAsync(" p01-b1-001 ", CancellationToken.None);
 
-        Assert.Equal(("P01-B1-001", 1), (detail.Code, detail.RecipeNumber));
+        Assert.Equal(("P1-B1-1", 1), (detail.Code, detail.RecipeNumber));
         Assert.Equal(["Minspar 200", "Silica", "Mason Stain 6001"], detail.Materials.Select(x => x.RawName));
         Assert.Equal(new MaterialRow("Mason Stain 6001", 2.5m, "%"), Assert.Single(detail.Additions));
-        Assert.Equal(("P01-B1", "Stain Spectrum ∆6 base", 2), (detail.Base!.Code, detail.Base.Name, detail.Base.VariationCount)); // the retired 003 is not counted
+        Assert.Equal(("P1-B1", "Stain Spectrum ∆6 base", 2), (detail.Base!.Code, detail.Base.Name, detail.Base.VariationCount)); // the retired 003 is not counted
         Assert.Equal(2, detail.Base.Formulation.Count);
         Assert.Equal(("2", 3.2m), (detail.Chemistry!.CalculationVersion, detail.Chemistry.Umf["SiO2"]));                       // the latest snapshot
         Assert.Equal([reduction.Id, oxidation.Id], detail.Photos.Select(x => x.ImageId));                                        // approved only, verified first
         Assert.Equal(("reduction", "porcelain", true), (detail.Photos[0].Atmosphere, detail.Photos[0].ClayBody, detail.Photos[0].Verified));
-        Assert.Contains("name=P01-B1-001.webp", detail.Photos[0].DisplayUrl.ToString());                                         // derivative, named by lab code
-        Assert.Contains("name=P01-B1-001.png", detail.Photos[1].DisplayUrl.ToString());                                          // no derivative yet: the original
+        Assert.Contains("name=P1-B1-1.webp", detail.Photos[0].DisplayUrl.ToString());                                         // derivative, named by lab code
+        Assert.Contains("name=P1-B1-1.png", detail.Photos[1].DisplayUrl.ToString());                                          // no derivative yet: the original
 
         Assert.Equal(detail.Id, (await f.Service.GetRecipeAsync(recipe.Id, CancellationToken.None)).Id);
     }
@@ -103,7 +103,7 @@ public sealed class RecipeLibraryTests
     public async Task A_variation_without_stored_rows_shows_base_plus_additions_and_a_recipe_outside_the_register_has_no_base()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var second = await f.Service.GetRecipeByCodeAsync("P01-B1-002", CancellationToken.None);
+        var second = await f.Service.GetRecipeByCodeAsync("P1-B1-2", CancellationToken.None);
         Assert.Equal([("Minspar 200", 16m), ("Silica", 84m), ("Mason Stain 6001", 5m)], second.Materials.Select(x => (x.RawName, x.Amount)));
         Assert.Null(second.Chemistry);
         Assert.Empty(second.Photos);
@@ -118,26 +118,26 @@ public sealed class RecipeLibraryTests
     public async Task All_active_recipes_list_by_code_and_a_base_lists_its_variations_with_a_cover_photo()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var first = await f.Db.Recipes.SingleAsync(x => x.Code == "P01-B1-001");
+        var first = await f.Db.Recipes.SingleAsync(x => x.Code == "P1-B1-1");
         f.Photo(first, ApprovalStatus.Approved, QualityStatus.Passed, verified: true, "reduction");
         f.Photo(first, ApprovalStatus.Approved, QualityStatus.Passed, verified: false, "oxidation");
         await f.Db.SaveChangesAsync();
 
         var all = await f.Service.ListRecipesAsync(null, null, null, null, CancellationToken.None);
-        Assert.Equal(["P01-B1-001", "P01-B1-002", null], all.Items.Select(x => x.Code));                        // retired 003 hidden, uncoded last
+        Assert.Equal(["P1-B1-1", "P1-B1-2", null], all.Items.Select(x => x.Code));                        // retired 003 hidden, uncoded last
         Assert.Equal(3, all.TotalCount);
 
         var variations = await f.Service.ListRecipesAsync(null, "p01-b1", null, 1, CancellationToken.None);
         var one = Assert.Single(variations.Items);
-        Assert.Equal(("P01-B1", 2, 2), (one.BaseCode, one.PhotoCount, variations.TotalCount));
-        Assert.Contains("name=P01-B1-001-thumb.png", one.CoverThumbnailUrl!.ToString());
-        var next = await f.Service.ListRecipesAsync(null, "P01-B1", variations.NextCursor, 1, CancellationToken.None);
-        Assert.Equal(("P01-B1-002", 0, null), (next.Items[0].Code, next.Items[0].PhotoCount, next.Items[0].CoverThumbnailUrl));
+        Assert.Equal(("P1-B1", 2, 2), (one.BaseCode, one.PhotoCount, variations.TotalCount));
+        Assert.Contains("name=P1-B1-1-thumb.png", one.CoverThumbnailUrl!.ToString());
+        var next = await f.Service.ListRecipesAsync(null, "P1-B1", variations.NextCursor, 1, CancellationToken.None);
+        Assert.Equal(("P1-B1-2", 0, null), (next.Items[0].Code, next.Items[0].PhotoCount, next.Items[0].CoverThumbnailUrl));
         Assert.Null(next.NextCursor);
 
-        Assert.Equal(["P01-B1-002"], (await f.Service.ListRecipesAsync("rose 5%", null, null, null, CancellationToken.None)).Items.Select(x => x.Code));
-        Assert.Equal(["P01-B1-002"], (await f.Service.ListRecipesAsync("b1-002", null, null, null, CancellationToken.None)).Items.Select(x => x.Code));
-        Assert.Empty((await f.Service.ListRecipesAsync(null, "A03-B2", null, null, CancellationToken.None)).Items);
+        Assert.Equal(["P1-B1-2"], (await f.Service.ListRecipesAsync("rose 5%", null, null, null, CancellationToken.None)).Items.Select(x => x.Code));
+        Assert.Equal(["P1-B1-2"], (await f.Service.ListRecipesAsync("b1-002", null, null, null, CancellationToken.None)).Items.Select(x => x.Code));
+        Assert.Empty((await f.Service.ListRecipesAsync(null, "A3-B2", null, null, CancellationToken.None)).Items);
         Assert.Equal("validation_error", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.ListRecipesAsync(null, "rose", null, null, CancellationToken.None))).Code);
     }
 
@@ -146,24 +146,60 @@ public sealed class RecipeLibraryTests
     {
         await using var f = new Fixture(); await f.InitAsync();
         var bases = await f.Service.ListBasesAsync(null, null, null, null, CancellationToken.None);
-        Assert.Equal(["A03-B2", "P01-B1"], bases.Items.Select(x => x.Code));
+        Assert.Equal(["A3-B2", "P1-B1"], bases.Items.Select(x => x.Code));
         Assert.Equal([0, 2], bases.Items.Select(x => x.VariationCount));
-        Assert.Equal(["P01-B1"], (await f.Service.ListBasesAsync("spectrum", null, null, null, CancellationToken.None)).Items.Select(x => x.Code));
-        Assert.Equal(["A03-B2"], (await f.Service.ListBasesAsync(null, "a03", null, null, CancellationToken.None)).Items.Select(x => x.Code));
+        Assert.Equal(["P1-B1"], (await f.Service.ListBasesAsync("spectrum", null, null, null, CancellationToken.None)).Items.Select(x => x.Code));
+        Assert.Equal(["A3-B2"], (await f.Service.ListBasesAsync(null, "a03", null, null, CancellationToken.None)).Items.Select(x => x.Code));
 
         var p01 = await f.Service.GetBaseAsync("p01-b1", CancellationToken.None);
         Assert.Equal(("Stain Spectrum ∆6 base", 2, 2), (p01.Name, p01.VariationCount, p01.Formulation.Count));
     }
 
     [Fact]
+    public async Task Customers_get_recipes_and_bases_without_the_lab_notes_and_admins_with_them()
+    {
+        await using var f = new Fixture(); await f.InitAsync();
+        f.P01B1.Description = "What this base tests"; f.P01B1.ChangeNote = "Added 2% rutile";
+        foreach (var r in f.Db.Recipes.Where(x => x.BaseGlazeId == f.P01B1.Id)) { r.Description = "Lab note"; r.OutcomeNote = "Crawled at the rim"; }
+        await f.Db.SaveChangesAsync();
+        Glazion.Api.Controllers.RecipesController As(bool admin) => new(f.Service)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        admin ? [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "Admin")] : [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "User")], "test"))
+                }
+            }
+        };
+
+        var customer = As(admin: false);
+        var baseGlaze = await customer.Base("P1-B1", CancellationToken.None);
+        Assert.Equal(("Stain Spectrum ∆6 base", string.Empty, (string?)null), (baseGlaze.Name, baseGlaze.Description, baseGlaze.ChangeNote));
+        Assert.All((await customer.Bases(null, null, null, null, CancellationToken.None)).Items, b => Assert.Equal((string.Empty, (string?)null), (b.Description, b.ChangeNote)));
+        var listed = (await customer.Recipes(null, "P1-B1", null, null, CancellationToken.None)).Items;
+        Assert.Equal(2, listed.Count);
+        Assert.All(listed, r => Assert.Equal((string.Empty, (string?)null), (r.Description, r.OutcomeNote)));
+        Assert.All((await customer.BaseRecipes("P1-B1", null, null, null, CancellationToken.None)).Items, r => Assert.Equal((string.Empty, (string?)null), (r.Description, r.OutcomeNote)));
+        var opened = await customer.RecipeByCode("P1-B1-1", CancellationToken.None);
+        Assert.Equal((string.Empty, (string?)null, 3), (opened.Description, opened.OutcomeNote, opened.Materials.Count));
+
+        var admin = As(admin: true);
+        Assert.Equal(("What this base tests", "Added 2% rutile"), ((await admin.Base("P1-B1", CancellationToken.None)).Description, (await admin.Base("P1-B1", CancellationToken.None)).ChangeNote));
+        var adminOpened = await admin.RecipeByCode("P1-B1-1", CancellationToken.None);
+        Assert.Equal(("Lab note", "Crawled at the rim"), (adminOpened.Description, adminOpened.OutcomeNote));
+    }
+
+    [Fact]
     public async Task Retired_and_unknown_recipes_and_unknown_bases_are_not_found()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var retired = await f.Db.Recipes.SingleAsync(x => x.Code == "P01-B1-003");
-        Assert.Equal("recipe_code_not_found", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetRecipeByCodeAsync("P01-B1-003", CancellationToken.None))).Code);
+        var retired = await f.Db.Recipes.SingleAsync(x => x.Code == "P1-B1-3");
+        Assert.Equal("recipe_code_not_found", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetRecipeByCodeAsync("P1-B1-3", CancellationToken.None))).Code);
         Assert.Equal(404, (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetRecipeAsync(retired.Id, CancellationToken.None))).Status);
         Assert.Equal("recipe_code_not_found", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetRecipeByCodeAsync("not-a-code", CancellationToken.None))).Code);
-        Assert.Equal("base_not_found", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetBaseAsync("P09-B9", CancellationToken.None))).Code);
+        Assert.Equal("base_not_found", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetBaseAsync("P9-B9", CancellationToken.None))).Code);
         Assert.Equal("base_not_found", (await Assert.ThrowsAsync<ApiProblemException>(() => f.Service.GetBaseAsync("rose", CancellationToken.None))).Code);
     }
 }

@@ -218,8 +218,9 @@ public sealed class GlazeChemistryTests
         var silica = suggestions[0];
         Assert.Equal("2.50 - 3.50", silica.Target);
         Assert.Equal(3, silica.Materials.Count);
-        Assert.Equal("Silica", silica.Materials[0].Name);                       // highest SiO2 first
-        Assert.True(silica.Materials[0].InRecipe);
+        // Too much silica: the recipe's own sources of it, the biggest share first, never a material it doesn't have.
+        Assert.Equal("Silica", silica.Materials[0].Name);
+        Assert.All(silica.Materials, m => Assert.True(m.InRecipe));
         Assert.Equal("Zinc Oxide", Assert.Single(suggestions[1].Materials).Name);
 
         var groups = GlazeChemistry.DisplayGroups(r.Chem);
@@ -356,6 +357,23 @@ public sealed class UmfCalculationServiceTests
     }
 
     [Fact]
+    public void Analysis_is_complete_only_when_every_material_is_analysed_and_used()
+    {
+        using var db = NewDb();
+        var complete = Service(db).Calculate(new UmfCalculateRequest(TestChemistry.Leach, "6"));
+        Assert.True(complete.AnalysisComplete);                       // so a B₂O₃ missing from the UMF is a real zero
+        Assert.Empty(complete.MaterialsWithoutAnalysis!);
+
+        var bare = Service(db).Calculate(new UmfCalculateRequest([.. TestChemistry.Leach, TestChemistry.Row("Bare Clay", 5)], "6"));
+        Assert.False(bare.AnalysisComplete);                          // its oxides are unknown, not zero
+        Assert.Equal(["Bare Clay"], bare.MaterialsWithoutAnalysis!);
+
+        var skipped = Service(db).Calculate(new UmfCalculateRequest([.. TestChemistry.Leach, TestChemistry.Row("Rutile", 2)], "6"));
+        Assert.False(skipped.AnalysisComplete);                       // a row left out leaves the analysis incomplete too
+        Assert.False(Service(db).Calculate(new UmfCalculateRequest([], "6")).AnalysisComplete);
+    }
+
+    [Fact]
     public void Calculator_reports_unavailable_when_data_is_missing()
     {
         using var db = NewDb();
@@ -369,8 +387,8 @@ public sealed class UmfCalculationServiceTests
     {
         await using var db = NewDb();
         var owner = Guid.NewGuid();
-        var recipe = new Recipe { Id = Guid.CreateVersion7(), Name = "A03-B1-001", Code = "A03-B1-001", OwnerUserId = owner,
-            RecipeJson = """{"baseCode":"A03-B1","full":[{"rawName":"Custer Feldspar","amount":40,"unit":"%"},{"rawName":"Silica","amount":30,"unit":"%"},{"rawName":"Vapenec Whiting","amount":20,"unit":"%"},{"rawName":"Kaolin","amount":10,"unit":"%"}]}""" };
+        var recipe = new Recipe { Id = Guid.CreateVersion7(), Name = "A3-B1-1", Code = "A3-B1-1", OwnerUserId = owner,
+            RecipeJson = """{"baseCode":"A3-B1","full":[{"rawName":"Custer Feldspar","amount":40,"unit":"%"},{"rawName":"Silica","amount":30,"unit":"%"},{"rawName":"Vapenec Whiting","amount":20,"unit":"%"},{"rawName":"Kaolin","amount":10,"unit":"%"}]}""" };
         var image = new ImageAsset { Id = Guid.CreateVersion7(), SourceType = ImageSourceType.UserUpload, UploadId = Guid.NewGuid(), OriginalKey = "k", DeclaredContentType = "image/jpeg",
             ApprovalStatus = ApprovalStatus.Approved, QualityStatus = QualityStatus.Passed, ChemistryStatus = ChemistryStatus.Pending, SourceVersion = 3 };
         db.Recipes.Add(recipe); db.ImageAssets.Add(image); db.RecipeImages.Add(new RecipeImage { RecipeId = recipe.Id, ImageId = image.Id, Verified = true });

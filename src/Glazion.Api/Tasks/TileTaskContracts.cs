@@ -3,7 +3,7 @@ using Glazion.Api.Retrieval;
 
 namespace Glazion.Api.Tasks;
 
-// Shapes match @glazion/types (TileTask, TileTaskEvent, AssignTileTasks*, ReassignTileTasks*). docs/features/tile-tasks.md.
+// Shapes match @glazion/types (TileTask, TileTaskEvent, AssignTileTasks*, ReassignTileTasks*). docs/tile-tasks.md.
 
 /// <summary>
 /// stage: Assigned (not started), Started (being made; recipe shown), Done (made, waiting for an admin to

@@ -14,12 +14,12 @@ public sealed class LabDataResetTests
     {
         await using var db = new GlazionDbContext(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("reset-" + Guid.NewGuid()).Options);
         var admin = new AppUser { Id = Guid.NewGuid(), Username = "admin", Role = UserRole.Admin, Status = AccountStatus.Active };
-        var ryan = new AppUser { Id = Guid.NewGuid(), Username = "ryan", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P05" };
-        var pilot = new AppUser { Id = Guid.NewGuid(), Username = "pilot", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P01" };
+        var ryan = new AppUser { Id = Guid.NewGuid(), Username = "ryan", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P5" };
+        var pilot = new AppUser { Id = Guid.NewGuid(), Username = "pilot", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P1" };
         db.Users.AddRange(admin, ryan, pilot);
         await db.SaveChangesAsync();
         var labCodes = new LabCodeService(db);
-        // P01-B1 came in with the import: one of its variations is an imported recipe. P05-B1 is lab work.
+        // P1-B1 came in with the import: one of its variations is an imported recipe. P5-B1 is lab work.
         var imported = await labCodes.RegisterBaseAsync(pilot, "Stain Spectrum", null, [new MaterialRow("Silica", 100, "%")], null, null, admin.Id, CancellationToken.None);
         var stain = await labCodes.RegisterVariationAsync(imported, "B1 + 2% stain", null, [new MaterialRow("Stain 6000", 2, "%")], pilot.Id, CancellationToken.None);
         stain.SourceType = RecipeSourceType.Imported;
@@ -32,8 +32,8 @@ public sealed class LabDataResetTests
 
         Assert.True(report.DryRun);
         Assert.Null(report.BackupSchema);
-        Assert.Equal(["P05-B1"], report.BasesCleared);
-        Assert.Equal(["P01-B1"], report.BasesKept);
+        Assert.Equal(["P5-B1"], report.BasesCleared);
+        Assert.Equal(["P1-B1"], report.BasesKept);
         Assert.Equal((1, 1, 1), (report.Cleared["Recipes by Id"], report.Cleared["BaseGlazes by Id"], report.Cleared["TileTasks by Id"]));
         Assert.Equal((1, 3), (report.ImportedRecipesKept, report.UsersKept));
         // A dry run changes nothing; a wrong phrase is a dry run too.

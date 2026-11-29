@@ -12,7 +12,7 @@ public static class Views
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public static UserDto User(AppUser u) => new(u.Id, u.Username, NullIfEmpty(u.DisplayName), u.Role, u.Status, u.CreatedAt, u.UpdatedAt, u.Email, u.ParticipantCode);
+    public static UserDto User(AppUser u) => new(u.Id, u.Username, NullIfEmpty(u.DisplayName), u.Role, u.Status, u.CreatedAt, u.UpdatedAt, u.Email, u.ParticipantCode, u.LegalHold, u.LegalHoldReason);
 
     public static CurrentUserDto CurrentUser(AppUser u) => new(u.Id, u.Username, NullIfEmpty(u.DisplayName), u.Role, u.Status, u.CreatedAt, u.Email, u.ParticipantCode);
 
@@ -53,6 +53,13 @@ public static class Views
         foreach (var id in ids) result.Add(await BaseAsync(db, id, includeRecipes: false, cancellationToken));
         return result;
     }
+
+    // Notes are the lab's own (client, 2026-11-17): a base's notes and change note, a variation's notes and its outcome
+    // reach admins only. Everyone else (participants in capture, customers, the chat) gets the glaze without them.
+    public static RecipeDto WithoutNotes(this RecipeDto r) => r with { Description = string.Empty, OutcomeNote = null };
+
+    public static BaseGlazeResponse WithoutNotes(this BaseGlazeResponse b) =>
+        b with { Description = string.Empty, ChangeNote = null, Recipes = b.Recipes?.Select(WithoutNotes).ToList() };
 
     private static bool IsEmptyJson(string? json) => string.IsNullOrWhiteSpace(json) || json.Trim() is "{}" or "null";
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;

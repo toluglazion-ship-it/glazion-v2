@@ -22,7 +22,7 @@ public enum UploadStatus { Created = 0, AwaitingUpload = 1, Uploaded = 2, Valida
 [JsonConverter(typeof(JsonStringEnumConverter<RecipeImageRelationship>))] public enum RecipeImageRelationship { TestTile, Reference, Variant }
 [JsonConverter(typeof(JsonStringEnumConverter<IndexModality>))] public enum IndexModality { Chemistry, Text, Visual }
 /// <summary>
-/// Where a tile task is (docs/features/tile-tasks.md). Only Cancelled and the participant's "done" are stored; InReview and Approved
+/// Where a tile task is (docs/tile-tasks.md). Only Cancelled and the participant's "done" are stored; InReview and Approved
 /// are read from the task's latest photo, and a rejected or failed photo puts the task back to Done (take it again).
 /// </summary>
 /// <summary>
@@ -43,17 +43,59 @@ public sealed class AppUser
     public UserRole Role { get; set; }
     public AccountStatus Status { get; set; } = AccountStatus.Active;
     public string? Email { get; set; }
-    /// <summary>Lab identity used in every code on tiles, sheets and files: group letter + two-digit participant number, e.g. "A03". Unique; assigned by an admin.</summary>
+    /// <summary>Lab identity used in every code on tiles, sheets and files: group letter + participant number with no zeros in front, e.g. "U1". Unique; assigned by an admin.</summary>
     public string? ParticipantCode { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>When the owner deleted the account. It can't sign in; who it was is in DeletedAccountArchives until restored or purged.</summary>
+    public DateTimeOffset? DeletedAt { get; set; }
+    /// <summary>
+    /// Held for a legal reason (an investigation, a court order): nothing about the account is ever purged while this
+    /// is on, deleted or not.
+    /// </summary>
+    public bool LegalHold { get; set; }
+    public string? LegalHoldReason { get; set; }
+    public DateTimeOffset? LegalHoldAt { get; set; }
+    public Guid? LegalHoldBy { get; set; }
     public ICollection<CaptureCode> AssignedCodes { get; set; } = new List<CaptureCode>();
     public ICollection<Upload> Uploads { get; set; } = new List<Upload>();
     public ICollection<BaseGlaze> BaseGlazes { get; set; } = new List<BaseGlaze>();
 }
 
+/// <summary>A one-time link to set a new password. Only the hash of the token is kept; the token is in the email.</summary>
+public sealed class PasswordResetToken
+{
+    public Guid Id { get; set; }
+    public Guid UserId { get; set; }
+    public string TokenHash { get; set; } = string.Empty;
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? UsedAt { get; set; }
+}
+
 /// <summary>
-/// One entry in a participant's base-glaze register, e.g. "A03-B2". The formulation can be corrected only until a tile of
+/// Who a deleted account belonged to, kept apart from the live data for the retention period and then removed
+/// (DeletedAccountPurge). Nothing in the apps reads it: no endpoint returns it and a deleted account cannot sign in.
+/// It lets the lab records left under a participant code be traced to a person if that is ever required.
+/// </summary>
+public sealed class DeletedAccountArchive
+{
+    public Guid Id { get; set; }
+    /// <summary>The account's id, which its lab records still point at.</summary>
+    public Guid UserId { get; set; }
+    public string Username { get; set; } = string.Empty;
+    public string DisplayName { get; set; } = string.Empty;
+    public string? Email { get; set; }
+    public string? ParticipantCode { get; set; }
+    public UserRole Role { get; set; }
+    public DateTimeOffset AccountCreatedAt { get; set; }
+    public DateTimeOffset DeletedAt { get; set; }
+    /// <summary>When this row is removed for good.</summary>
+    public DateTimeOffset PurgeAfter { get; set; }
+}
+
+/// <summary>
+/// One entry in a participant's base-glaze register, e.g. "U1-B2". The formulation can be corrected only until a tile of
 /// one of its variations has been made; after that a changed base is a new base (B3) that records which base it was
 /// derived from and what changed, so existing photos keep showing the recipe they were made with. Base numbers are never reused.
 /// </summary>
@@ -65,7 +107,7 @@ public sealed class BaseGlaze
     /// <summary>Snapshot of the owner's participant code at creation, so the code stays stable even if the account changes.</summary>
     public string ParticipantCode { get; set; } = string.Empty;
     public int BaseNumber { get; set; }
-    /// <summary>"{ParticipantCode}-B{BaseNumber}", e.g. "A03-B2".</summary>
+    /// <summary>"{ParticipantCode}-B{BaseNumber}", e.g. "U1-B2".</summary>
     public string Code { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
@@ -77,7 +119,7 @@ public sealed class BaseGlaze
     public string? ChangeNote { get; set; }
     /// <summary>
     /// The variation this base was promoted from: a tester built on that tile, so its base + additions became a new
-    /// constant (A03-B1-004 → A03-B5). A variation is promoted at most once.
+    /// constant (U1-B1-4 → U1-B5). A variation is promoted at most once.
     /// </summary>
     public Guid? PromotedFromRecipeId { get; set; }
     public Recipe? PromotedFromRecipe { get; set; }
@@ -153,7 +195,7 @@ public sealed class Recipe
     public BaseGlaze? BaseGlaze { get; set; }
     /// <summary>1..2000 within the base (shown as 001 … 999, then 1000 … 2000); never reused, even for failed tests.</summary>
     public int? RecipeNumber { get; set; }
-    /// <summary>"{Participant}-B{Base}-{RecipeNumber:000}", e.g. "A03-B2-009". Unique. The short identifier written on the tile.</summary>
+    /// <summary>"{Participant}-B{Base}-{RecipeNumber}", e.g. "U1-B2-9". Unique. The short identifier written on the tile.</summary>
     public string? Code { get; set; }
     /// <summary>Additions on top of the base formulation as material rows [{ rawName, amount, unit }].</summary>
     public string AdditionsJson { get; set; } = "[]";
@@ -231,11 +273,28 @@ public sealed class Upload
     /// <summary>The tile task this photo was taken for, when it was taken from one (or matched one: same recipe, clay body and participant).</summary>
     public Guid? TileTaskId { get; set; }
     public TileTask? TileTask { get; set; }
+    /// <summary>
+    /// Every tile this photo shows (meeting 2026-11-17: tiles placed side by side and taken in one photo), the one in
+    /// TileTaskId included. Written for every photo of a tile, so a tile's stage reads its photos from here.
+    /// </summary>
+    public ICollection<TileTaskPhoto> Tiles { get; set; } = new List<TileTaskPhoto>();
+    /// <summary>The clay bodies of the other tiles in the same photo, besides ClayBody, left to right after it.</summary>
+    public List<string> ExtraClayBodies { get; set; } = [];
+    /// <summary>
+    /// The photos of one recipe taken together (meeting 2026-11-18): the tiles side by side in one photo, and the
+    /// porcelain tile on its own, front and back. Each is its own upload; they share this id, are reviewed as one
+    /// and show as one result. Null for a photo taken on its own.
+    /// </summary>
+    public Guid? SetId { get; set; }
+    /// <summary>The glaze defect the tile shows (GlazeDefects), as chosen in Capture; null when not recorded.</summary>
+    public string? GlazeDefect { get; set; }
+    /// <summary>An optional note on the defect, by the photographer or an admin; admins only see it on results.</summary>
+    public string? DefectNote { get; set; }
 }
 
 /// <summary>
 /// One test tile to make: a recipe on one clay body, given to one participant, usually with a due date
-/// (docs/features/tile-tasks.md). The participant says when the tile is made and photographs it; what happens to the photo
+/// (docs/tile-tasks.md). The participant says when the tile is made and photographs it; what happens to the photo
 /// (in review, approved, rejected) is read from the upload, never copied here, so the task cannot drift from review.
 /// A recipe has at most one live (not cancelled) task per clay body.
 /// </summary>
@@ -270,10 +329,21 @@ public sealed class TileTask
     /// <summary>Changes on every write; clients send it back as version so a stale screen cannot overwrite a newer change.</summary>
     public Guid ConcurrencyStamp { get; set; } = Guid.NewGuid();
     public ICollection<Upload> Uploads { get; set; } = new List<Upload>();
+    /// <summary>The photos showing this tile: its own, and any taken together with other tiles.</summary>
+    public ICollection<TileTaskPhoto> Photos { get; set; } = new List<TileTaskPhoto>();
     public ICollection<TileTaskEvent> Events { get; set; } = new List<TileTaskEvent>();
 }
 
 /// <summary>A task's history: who assigned, reassigned, marked done or cancelled it, and when.</summary>
+/// <summary>One tile shown in one photo. A photo of several tiles side by side has one of these for each.</summary>
+public sealed class TileTaskPhoto
+{
+    public Guid TileTaskId { get; set; }
+    public TileTask TileTask { get; set; } = null!;
+    public Guid UploadId { get; set; }
+    public Upload Upload { get; set; } = null!;
+}
+
 public sealed class TileTaskEvent
 {
     public Guid Id { get; set; }
@@ -287,6 +357,32 @@ public sealed class TileTaskEvent
     public Guid? ToUserId { get; set; }
     public string? Note { get; set; }
     public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>When the emails about this event went out (or it was decided none were needed). Null: not yet looked at.</summary>
+    public DateTimeOffset? NotifiedAt { get; set; }
+}
+
+/// <summary>
+/// What admins (and owners) did to an account that matters later: deleted, restored, put on or taken off legal hold,
+/// exported, purged. Kept for as long as the account's records are; it is what to show if asked who saw what, when.
+/// </summary>
+public sealed class AccountAuditEvent
+{
+    public Guid Id { get; set; }
+    public Guid UserId { get; set; }
+    /// <summary>deleted, restored, legal_hold_on, legal_hold_off, exported, purged.</summary>
+    public string Kind { get; set; } = string.Empty;
+    public Guid ActorUserId { get; set; }
+    public string? Note { get; set; }
+    public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>A reminder or digest that has been sent, so it is sent once: Kind plus what it was about (Key).</summary>
+public sealed class EmailLog
+{
+    public Guid Id { get; set; }
+    public string Kind { get; set; } = string.Empty;
+    public string Key { get; set; } = string.Empty;
+    public DateTimeOffset SentAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
 /// <summary>
@@ -378,6 +474,19 @@ public sealed class ImageAsset
     /// every tile records it; null means not recorded (images captured before 2026-10-13).
     /// </summary>
     public string? ClayBody { get; set; }
+    /// <summary>The clay bodies of the other tiles in the same photo (several tiles taken together), besides ClayBody, left to right after it.</summary>
+    public List<string> ExtraClayBodies { get; set; } = [];
+    /// <summary>The upload's SetId: the other photos of the same set (tiles together, porcelain front and back) share it.</summary>
+    public Guid? PhotoSetId { get; set; }
+    /// <summary>The glaze defect the tile shows (GlazeDefects): "none", "running", "crazing"...; null when not recorded.</summary>
+    public string? GlazeDefect { get; set; }
+    /// <summary>The upload's DefectNote: lab information, never shown to customers.</summary>
+    public string? DefectNote { get; set; }
+    /// <summary>Several tiles side by side in this one photo.</summary>
+    public bool ShowsSeveralTiles => ClayBodies().Count > 1;
+
+    /// <summary>Every clay body in the photo, left to right as the tiles were laid out: ClayBody, then the others.</summary>
+    public IReadOnlyList<string> ClayBodies() => ClayBody is null ? ExtraClayBodies : [ClayBody, .. ExtraClayBodies.Where(c => c != ClayBody)];
     /// <summary>Controlled labels supplied at ingestion (colourFamily, surface, opacity...). Proposed, not approved, until review.</summary>
     public string LabelsJson { get; set; } = "{}";
     /// <summary>Increments on every label/recipe/approval change. Indexing supersedes an old vector only after a newer SourceVersion is live.</summary>
@@ -395,7 +504,7 @@ public sealed class ImageAsset
 }
 
 /// <summary>
-/// A copy of a library photo made with an image model from the photo itself (docs/features/ai-copies.md): the same glaze,
+/// A copy of a library photo made with an image model from the photo itself (docs/ai-copies.md): the same glaze,
 /// photographed afresh, so the corpus's photos can be shown without showing someone else's picture. An admin compares
 /// it with the original and approves it, or makes another.
 /// </summary>
@@ -667,6 +776,10 @@ public sealed class Experiment
     public string StagesJson { get; set; } = "[]";
     /// <summary>Each cup now (ExperimentCup): what is in it, in grams.</summary>
     public string CupsJson { get; set; } = "[]";
+    /// <summary>"line" (colorant stages), "triaxial" or "quadriaxial" (a blend, 2026-11-27).</summary>
+    public string Kind { get; set; } = "line";
+    /// <summary>A blend's settings and cups as JSON (BlendState); null for a line blend.</summary>
+    public string? BlendJson { get; set; }
     public Guid CreatedBy { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;

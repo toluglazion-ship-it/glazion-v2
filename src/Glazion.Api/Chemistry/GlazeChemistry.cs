@@ -228,7 +228,7 @@ public static partial class GlazeChemistry
     public sealed record SuggestionMaterial(string Name, double OxideContent, bool InRecipe);
     public sealed record Suggestion(string Oxide, double Current, string Target, string Direction, IReadOnlyList<SuggestionMaterial> Materials, double MinUmf, double MaxUmf, string? Notes);
 
-    /// <summary>suggestOptimisations: for each out-of-range oxide, the top 3 materials with more than 5% of it.</summary>
+    /// <summary>suggestOptimisations: for each out-of-range oxide, up to 3 materials to change: to bring it down, the recipe's own sources of it; to bring it up, the richest materials (the recipe's own first).</summary>
     public static IReadOnlyList<Suggestion> SuggestOptimisations(ChemistryData data, RecipeResult? result, string? cone)
     {
         var suggestions = new List<Suggestion>();
@@ -240,10 +240,25 @@ public static partial class GlazeChemistry
             if (value < limit.MinUmf) direction = "increase";
             else if (value > limit.MaxUmf) direction = "decrease";
             else continue;
-            var candidates = data.Materials
-                .Select(m => (m, pct: m.OxideAnalysis.Where(a => a.Key == limit.Oxide).Select(a => ToNumber(a.Value)).DefaultIfEmpty(0).First()))
+            double Pct(ChemMaterial m) => m.OxideAnalysis.Where(a => a.Key == limit.Oxide).Select(a => ToNumber(a.Value)).DefaultIfEmpty(0).First();
+            // Too much: the recipe's own materials that bring the oxide in, the biggest share first ("reduce Whiting",
+            // not a material it doesn't have). Too little, or nothing in the recipe brings it: the richest materials,
+            // the recipe's own first.
+            var own = direction == "decrease"
+                ? (result?.Lines ?? [])
+                    .Select(l => (line: l, m: data.Materials.FirstOrDefault(m => m.Id == l.MaterialId)))
+                    .Where(x => x.m is not null && Pct(x.m) > 0)
+                    .OrderByDescending(x => Pct(x.m!) * x.line.PartsPct)
+                    .Select(x => new SuggestionMaterial(x.m!.Name, Pct(x.m!), true))
+                    .DistinctBy(x => x.Name)
+                    .Take(3)
+                    .ToList()
+                : [];
+            var candidates = own.Count > 0 ? own : data.Materials
+                .Select(m => (m, pct: Pct(m)))
                 .Where(x => x.pct > 5)
-                .OrderByDescending(x => x.pct) // stable: list order on ties
+                .OrderByDescending(x => inRecipe.Contains(x.m.Id))
+                .ThenByDescending(x => x.pct) // stable: list order on ties
                 .Take(3)
                 .Select(x => new SuggestionMaterial(x.m.Name, x.pct, inRecipe.Contains(x.m.Id)))
                 .ToList();

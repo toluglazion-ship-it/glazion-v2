@@ -27,29 +27,29 @@ public sealed class VariationPromotionTests
     {
         await using var db = NewDb();
         var service = new LabCodeService(db);
-        var p01 = await UserAsync(db, "P01");
+        var p01 = await UserAsync(db, "P1");
         var b1 = await service.RegisterBaseAsync(p01, "Base 1", null, Base, null, null, p01.Id, CancellationToken.None);
         var zircon3 = await service.RegisterVariationAsync(b1, "3% zircon", null, [new("Zircopax", 3, "%")], p01.Id, CancellationToken.None);
         await service.RegisterVariationAsync(b1, "6% zircon", null, [new("Zircopax", 6, "%")], p01.Id, CancellationToken.None);
 
         var b2 = await service.PromoteVariationAsync(zircon3, p01, null, null, p01.Id, CancellationToken.None);
 
-        Assert.Equal("P01-B2", b2.Code);
+        Assert.Equal("P1-B2", b2.Code);
         Assert.Equal("3% zircon", b2.Name);
         Assert.Equal(b1.Id, b2.DerivedFromBaseId);
         Assert.Equal(zircon3.Id, b2.PromotedFromRecipeId);
-        Assert.Equal("Promoted from P01-B1-001: P01-B1 + 3% Zircopax", b2.ChangeNote);
+        Assert.Equal("Promoted from P1-B1-1: P1-B1 + 3% Zircopax", b2.ChangeNote);
         var formulation = JsonSerializer.Deserialize<List<MaterialRow>>(b2.FormulationJson, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         Assert.Equal(Base.Append(new MaterialRow("Zircopax", 3, "%")), formulation);
 
         // Variations under the new base start again at 001, and the zircon is part of the base they build on.
         var iron1 = await service.RegisterVariationAsync(b2, "3% zircon + 1% iron", null, [new("Red Iron Oxide", 1, "%")], p01.Id, CancellationToken.None);
-        Assert.Equal("P01-B2-001", iron1.Code);
+        Assert.Equal("P1-B2-1", iron1.Code);
         Assert.Contains("\"Zircopax\"", iron1.RecipeJson);
 
         var again = await Assert.ThrowsAsync<LabCodeException>(() => service.PromoteVariationAsync(zircon3, p01, null, null, p01.Id, CancellationToken.None));
         Assert.Equal(("already_promoted", 409), (again.Code, again.StatusCode));
-        Assert.Contains("P01-B2", again.Message);
+        Assert.Contains("P1-B2", again.Message);
     }
 
     [Fact]
@@ -57,13 +57,13 @@ public sealed class VariationPromotionTests
     {
         await using var db = NewDb();
         var service = new LabCodeService(db);
-        var p01 = await UserAsync(db, "P01");
-        var a02 = await UserAsync(db, "A02");
+        var p01 = await UserAsync(db, "P1");
+        var a02 = await UserAsync(db, "A2");
         var b1 = await service.RegisterBaseAsync(p01, "Base 1", null, Base, null, null, p01.Id, CancellationToken.None);
         var v = await service.RegisterVariationAsync(b1, "2% shell pink", null, [new("Shell Pink 6000", 2, "%")], p01.Id, CancellationToken.None);
 
         var inA02 = await service.PromoteVariationAsync(v, a02, "Pink base", "Liked the 2% pink", a02.Id, CancellationToken.None);
-        Assert.Equal(("A02-B1", "Pink base", "Liked the 2% pink"), (inA02.Code, inA02.Name, inA02.Description));
+        Assert.Equal(("A2-B1", "Pink base", "Liked the 2% pink"), (inA02.Code, inA02.Name, inA02.Description));
 
         var plain = new Recipe { Id = Guid.NewGuid(), Name = "Admin recipe" };
         Assert.Equal("not_a_variation", (await Assert.ThrowsAsync<LabCodeException>(() => service.PromoteVariationAsync(plain, p01, null, null, p01.Id, CancellationToken.None))).Code);
@@ -78,13 +78,13 @@ public sealed class VariationPromotionTests
     {
         await using var db = NewDb();
         var service = new LabCodeService(db);
-        var p01 = await UserAsync(db, "P01");
+        var p01 = await UserAsync(db, "P1");
         var b1 = await service.RegisterBaseAsync(p01, "Base 1", null, Base, null, null, p01.Id, CancellationToken.None);
         await service.RegisterVariationAsync(b1, "first", null, [], p01.Id, CancellationToken.None);
 
         var series = new[] { 2m, 5m, 7.5m, 10m }.Select(pct => new VariationInput($"{pct}% shell pink", null, [new("Shell Pink 6000", pct, "%")])).ToList();
         var created = await service.RegisterVariationsAsync(b1, series, p01.Id, CancellationToken.None);
-        Assert.Equal(["P01-B1-002", "P01-B1-003", "P01-B1-004", "P01-B1-005"], created.Select(x => x.Code!).ToArray());
+        Assert.Equal(["P1-B1-2", "P1-B1-3", "P1-B1-4", "P1-B1-5"], created.Select(x => x.Code!).ToArray());
         Assert.Equal("7.5% shell pink", created[2].Name);
 
         var broken = new List<VariationInput> { new("ok", null, []), new("", null, []) };
@@ -101,14 +101,14 @@ public sealed class VariationPromotionTests
     {
         await using var db = NewDb();
         var service = new LabCodeService(db);
-        var p01 = await UserAsync(db, "P01");
+        var p01 = await UserAsync(db, "P1");
         var b1 = await service.RegisterBaseAsync(p01, "Base 1", null, Base, null, null, p01.Id, CancellationToken.None);
-        db.Recipes.Add(new Recipe { Id = Guid.NewGuid(), Name = "n", BaseGlazeId = b1.Id, RecipeNumber = 1998, Code = "P01-B1-1998" });
+        db.Recipes.Add(new Recipe { Id = Guid.NewGuid(), Name = "n", BaseGlazeId = b1.Id, RecipeNumber = 1998, Code = "P1-B1-1998" });
         await db.SaveChangesAsync();
 
         var three = Enumerable.Range(1, 3).Select(i => new VariationInput($"v{i}", null, [])).ToList();
         var ex = await Assert.ThrowsAsync<LabCodeException>(() => service.RegisterVariationsAsync(b1, three, p01.Id, CancellationToken.None));
-        Assert.Equal("P01-B1 has room for 2 more variations, not 3.", ex.Message);
+        Assert.Equal("P1-B1 has room for 2 more variations, not 3.", ex.Message);
     }
 
     [Fact]
@@ -178,14 +178,14 @@ public sealed class ClayBodyTests
     private static async Task<(GlazionDbContext Db, ImageAsset Uploaded, ImageAsset ImportedForThem, ImageAsset Other, Guid BatchId)> ParticipantFixtureAsync()
     {
         var db = new GlazionDbContext(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("claybody-p-" + Guid.NewGuid()).Options);
-        var p01 = new AppUser { Id = Guid.NewGuid(), Username = "pilot_p01", ParticipantCode = "P01", Role = UserRole.User };
+        var p01 = new AppUser { Id = Guid.NewGuid(), Username = "pilot_p01", ParticipantCode = "P1", Role = UserRole.User };
         var code = new CaptureCode { Id = Guid.NewGuid(), AssignedUserId = p01.Id, CodeHash = "h", MaskedSuffix = "ABCD" };
         var batch = new ImportBatch { Id = Guid.NewGuid(), Name = "NO STAIN", CreatedBy = Guid.NewGuid() };
         var otherBatch = new ImportBatch { Id = Guid.NewGuid(), Name = "Glazy corpus", CreatedBy = Guid.NewGuid() };
         var upload = new Upload { Id = Guid.NewGuid(), OwnerUserId = p01.Id, CaptureCodeId = code.Id, ObjectKey = "u", OriginalFileName = "a.jpg", ContentType = "image/jpeg" };
         var record = new ImportRecord { Id = Guid.NewGuid(), BatchId = batch.Id, ExternalRecordId = "r1", ObjectKey = "k1", FileName = "b.jpg", DeclaredContentType = "image/jpeg" };
         var otherRecord = new ImportRecord { Id = Guid.NewGuid(), BatchId = otherBatch.Id, ExternalRecordId = "g1", ObjectKey = "k2", FileName = "c.jpg", DeclaredContentType = "image/jpeg" };
-        var coded = new Recipe { Id = Guid.NewGuid(), Name = "pink", Code = "P01-B1-001" };
+        var coded = new Recipe { Id = Guid.NewGuid(), Name = "pink", Code = "P1-B1-1" };
         var imported = new Recipe { Id = Guid.NewGuid(), Name = "glazy 123", SourceType = RecipeSourceType.Imported };
         ImageAsset Asset(Guid? uploadId, Guid? recordId, ApprovalStatus approval) => new()
         {
@@ -212,7 +212,7 @@ public sealed class ClayBodyTests
         Assert.Empty(db.ProcessingJobs);
         Assert.All(await db.ImageAssets.AsNoTracking().ToListAsync(), a => Assert.Null(a.ClayBody));       // nothing written
 
-        var real = await ClayBodyBackfill.ApplyAsync(db, "porcelain", new ClayBodyBackfill.Selector(ParticipantCode: "P01"), onlyIfMissing: true, dryRun: false, CancellationToken.None);
+        var real = await ClayBodyBackfill.ApplyAsync(db, "porcelain", new ClayBodyBackfill.Selector(ParticipantCode: "P1"), onlyIfMissing: true, dryRun: false, CancellationToken.None);
         Assert.Equal((2, 2), (real.Updated, real.ReindexQueued));
         var after = await db.ImageAssets.AsNoTracking().ToDictionaryAsync(x => x.Id, x => x.ClayBody);
         Assert.Equal(("porcelain", "porcelain", (string?)null), (after[uploaded.Id], after[importedForThem.Id], after[other.Id]));
@@ -228,18 +228,18 @@ public sealed class ClayBodyTests
         var sources = await ClayBodyBackfill.SourcesAsync(db, CancellationToken.None);
         Assert.Contains(sources, s => s.Kind == "importBatch" && s.Label.StartsWith("NO STAIN") && s.Images == 1 && s.WithClayBody == 1);
         Assert.Contains(sources, s => s.Kind == "importBatch" && s.Label.StartsWith("Glazy corpus") && s.Images == 1 && s.WithClayBody == 0);
-        Assert.Contains(sources, s => s.Kind == "participant" && s.Key == "P01" && s.Images == 2 && s.WithClayBody == 1);
+        Assert.Contains(sources, s => s.Kind == "participant" && s.Key == "P1" && s.Images == 2 && s.WithClayBody == 1);
         Assert.Contains(sources, s => s.Kind == "all" && s.Images == 3 && s.WithClayBody == 1);
     }
 
     [Theory]
     [InlineData(true, false, null)]
     [InlineData(false, true, null)]
-    [InlineData(false, false, "P1")]
+    [InlineData(false, false, "P100")]
     public async Task A_selection_needs_exactly_one_valid_selector(bool ids, bool batch, string? participant)
     {
         await using var db = new GlazionDbContext(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("claybody-s-" + Guid.NewGuid()).Options);
-        var selector = new ClayBodyBackfill.Selector(ids ? [Guid.NewGuid()] : null, batch ? Guid.NewGuid() : null, participant ?? (ids || batch ? "P01" : null));
+        var selector = new ClayBodyBackfill.Selector(ids ? [Guid.NewGuid()] : null, batch ? Guid.NewGuid() : null, participant ?? (ids || batch ? "P1" : null));
         Assert.Equal(400, (await Assert.ThrowsAsync<ApiProblemException>(() => ClayBodyBackfill.ApplyAsync(db, "porcelain", selector, true, true, CancellationToken.None))).Status);
     }
 }

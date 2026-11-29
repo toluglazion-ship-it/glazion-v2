@@ -17,10 +17,10 @@ public sealed class TileTaskTests
     {
         public GlazionDbContext Db { get; } = new(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("tasks-" + Guid.NewGuid()).Options);
         public AppUser Admin { get; } = new() { Id = Guid.NewGuid(), Username = "admin", Role = UserRole.Admin, Status = AccountStatus.Active };
-        public AppUser Ada { get; } = new() { Id = Guid.NewGuid(), Username = "ada", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "A01" };
-        public AppUser Ben { get; } = new() { Id = Guid.NewGuid(), Username = "ben", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "A02" };
+        public AppUser Ada { get; } = new() { Id = Guid.NewGuid(), Username = "ada", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "A1" };
+        public AppUser Ben { get; } = new() { Id = Guid.NewGuid(), Username = "ben", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "A2" };
         public AppUser Pending { get; } = new() { Id = Guid.NewGuid(), Username = "new", Role = UserRole.User, Status = AccountStatus.Pending };
-        public Recipe Celadon { get; } = new() { Id = Guid.NewGuid(), Name = "Celadon", Code = "A01-B1-001" };
+        public Recipe Celadon { get; } = new() { Id = Guid.NewGuid(), Name = "Celadon", Code = "A1-B1-1" };
         public Recipe Shino { get; } = new() { Id = Guid.NewGuid(), Name = "Shino" };
         public TileTaskService Tasks { get; }
 
@@ -314,7 +314,7 @@ public sealed class TileTaskTests
     public async Task The_participants_list_carries_each_recipe_as_mixed()
     {
         await using var f = await new Fixture().InitAsync();
-        var baseGlaze = new BaseGlaze { Id = Guid.NewGuid(), OwnerUserId = f.Ada.Id, ParticipantCode = "A01", BaseNumber = 1, Code = "A01-B1", Name = "Leach", Cone = "6", Atmosphere = "oxidation",
+        var baseGlaze = new BaseGlaze { Id = Guid.NewGuid(), OwnerUserId = f.Ada.Id, ParticipantCode = "A1", BaseNumber = 1, Code = "A1-B1", Name = "Leach", Cone = "6", Atmosphere = "oxidation",
             FormulationJson = """[{"rawName":"Silica","amount":30,"unit":"%"},{"rawName":"Kaolin","amount":70,"unit":"%"}]""" };
         f.Db.BaseGlazes.Add(baseGlaze);
         var celadon = await f.Db.Recipes.SingleAsync(r => r.Id == f.Celadon.Id);
@@ -343,7 +343,7 @@ public sealed class TileTaskTests
         Assert.Null(Assert.Single(before).Recipe);
         Assert.Equal((TileTaskStage.Started, true), (started.Stage, started.Recipe is not null));
         var recipe = Assert.Single(list).Recipe!;
-        Assert.Equal(("A01-B1", "Leach", "6", "oxidation"), (recipe.BaseCode, recipe.BaseName, recipe.Cone, recipe.Atmosphere));
+        Assert.Equal(("A1-B1", "Leach", "6", "oxidation"), (recipe.BaseCode, recipe.BaseName, recipe.Cone, recipe.Atmosphere));
         Assert.Equal(["Silica", "Kaolin"], recipe.Base.Select(m => m.Name));
         Assert.Equal(("Ochre", 2m), (Assert.Single(recipe.Additions).Name, recipe.Additions[0].Amount));
         Assert.Equal(3, recipe.Materials.Count);
@@ -399,6 +399,329 @@ public sealed class TileTaskTests
         public Task PutAsync(string k, byte[] c, string t, CancellationToken ct) => Task.CompletedTask;
     }
 
+
+    [Fact]
+    public async Task One_photo_of_tiles_side_by_side_counts_for_each_of_them_and_carries_every_clay_body()
+    {
+        // Meeting 2026-11-17: porcelain, stoneware and red clay placed together and taken in one photo clear all three.
+        await using var f = await new Fixture().InitAsync();
+        var created = (await f.AssignAsync(f.Ada, [f.Celadon.Id], ["porcelain", "stoneware", "red_body"])).Created;
+        foreach (var t in created) await f.ApprovedAsync(t.Id, f.Ada);
+        f.Db.ChangeTracker.Clear();
+        var storage = new MemoryStorage();
+        var controller = new Glazion.Api.Controllers.UploadsController(f.Db, storage, new ImageIngestionService(f.Db), new LabCodeService(f.Db), f.Tasks,
+            Options.Create(new UploadOptions()), Options.Create(new IngestionOptions()), NullLogger<Glazion.Api.Controllers.UploadsController>.Instance)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, f.Ada.Id.ToString())], "test"))
+                }
+            }
+        };
+        static T Value<T>(Microsoft.AspNetCore.Mvc.ActionResult<T> result) => result.Value ?? (T)((Microsoft.AspNetCore.Mvc.ObjectResult)result.Result!).Value!;
+        var porcelain = created.Single(t => t.ClayBody == "porcelain");
+        var stoneware = created.Single(t => t.ClayBody == "stoneware");
+        var red = created.Single(t => t.ClayBody == "red_body");
+
+        // Two tiles of the same clay body can't be one photo's pair; a tile with no task of its own isn't either.
+        var same = await Assert.ThrowsAsync<ApiProblemException>(() => controller.Create(new CreateUploadRequest(null, "t.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            ExtraTaskIds: [porcelain.Id, Guid.NewGuid()]), CancellationToken.None));
+        Assert.Equal("task_not_found", same.Code);
+
+        // Porcelain and stoneware side by side: one photo, both tiles in review; red clay still waits for its photo.
+        var upload = Value(await controller.Create(new CreateUploadRequest(null, "t.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            new UploadBackInput("back.jpg", "image/jpeg", 400), ExtraTaskIds: [stoneware.Id]), CancellationToken.None));
+        var presign = Value(await controller.Presign(upload.Id, CancellationToken.None));
+        storage.Objects[presign.ObjectKey] = 1000;
+        storage.Objects[presign.Back!.ObjectKey] = 400;
+        Value(await controller.Complete(upload.Id, null, CancellationToken.None));
+        f.Db.ChangeTracker.Clear();
+
+        Assert.Equal(["porcelain", "stoneware"], upload.ClayBodies);
+        Assert.Equal((TileTaskStage.InReview, TileTaskStage.InReview, TileTaskStage.AwaitingPhoto),
+            ((await f.GetAsync(porcelain.Id)).Stage, (await f.GetAsync(stoneware.Id)).Stage, (await f.GetAsync(red.Id)).Stage));
+        var asset = await f.Db.ImageAssets.SingleAsync(a => a.UploadId == upload.Id);
+        Assert.Equal(["porcelain", "stoneware"], asset.ClayBodies());
+        Assert.Equal(1, await f.Db.ImageAssets.CountAsync()); // one photo in the library, not two
+
+        // The tile already in the photo can't go in another; the one left can, on its own.
+        var again = await Assert.ThrowsAsync<ApiProblemException>(() => controller.Create(new CreateUploadRequest(null, "t2.jpg", "image/jpeg", 1000, null, null, null, null, red.Id,
+            ExtraTaskIds: [stoneware.Id]), CancellationToken.None));
+        Assert.NotNull(again.Code);
+        var alone = Value(await controller.Create(new CreateUploadRequest(null, "t3.jpg", "image/jpeg", 1000, null, null, null, null, red.Id), CancellationToken.None));
+        Assert.Equal(["red_body"], alone.ClayBodies);
+    }
+
+    [Fact]
+    public async Task A_photo_set_of_the_tiles_together_and_the_porcelain_front_and_back_is_sent_and_reviewed_as_one()
+    {
+        // Meeting 2026-11-18: three photos at most (porcelain front, its back, all the tiles side by side), one at least.
+        await using var f = await new Fixture().InitAsync();
+        var created = (await f.AssignAsync(f.Ada, [f.Celadon.Id], ["porcelain", "stoneware", "red_body"])).Created;
+        foreach (var t in created) await f.ApprovedAsync(t.Id, f.Ada);
+        f.Db.ChangeTracker.Clear();
+        var storage = new MemoryStorage();
+        Glazion.Api.Controllers.UploadsController As(AppUser user) => new(f.Db, storage, new ImageIngestionService(f.Db), new LabCodeService(f.Db), f.Tasks,
+            Options.Create(new UploadOptions()), Options.Create(new IngestionOptions()), NullLogger<Glazion.Api.Controllers.UploadsController>.Instance)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, user.Id.ToString())], "test"))
+                }
+            }
+        };
+        var controller = As(f.Ada);
+        static T Value<T>(Microsoft.AspNetCore.Mvc.ActionResult<T> result) => result.Value ?? (T)((Microsoft.AspNetCore.Mvc.ObjectResult)result.Result!).Value!;
+        async Task SendAsync(UploadDto upload)
+        {
+            var presign = Value(await controller.Presign(upload.Id, CancellationToken.None));
+            storage.Objects[presign.ObjectKey] = 1000;
+            if (presign.Back is { } back) storage.Objects[back.ObjectKey] = 400;
+            Value(await controller.Complete(upload.Id, null, CancellationToken.None));
+            f.Db.ChangeTracker.Clear();
+        }
+        var porcelain = created.Single(t => t.ClayBody == "porcelain");
+        var stoneware = created.Single(t => t.ClayBody == "stoneware");
+        var red = created.Single(t => t.ClayBody == "red_body");
+        var set = Guid.NewGuid();
+
+        // The porcelain alone, front and back.
+        var single = Value(await controller.Create(new CreateUploadRequest(null, "front.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            new UploadBackInput("back.jpg", "image/jpeg", 400), SetId: set), CancellationToken.None));
+        await SendAsync(single);
+        Assert.Equal(TileTaskStage.InReview, (await f.GetAsync(porcelain.Id)).Stage);
+
+        // The porcelain is in review now: outside the set it can't be in another photo; in the set it goes in the one of
+        // the tiles together, left to right.
+        var outside = await Assert.ThrowsAsync<ApiProblemException>(() => controller.Create(new CreateUploadRequest(null, "all.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            ExtraTaskIds: [stoneware.Id, red.Id]), CancellationToken.None));
+        Assert.Equal(409, outside.Status);
+        var together = Value(await controller.Create(new CreateUploadRequest(null, "all.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            ExtraTaskIds: [stoneware.Id, red.Id], SetId: set), CancellationToken.None));
+        Assert.Equal((set, set), (single.SetId, together.SetId));
+        Assert.Equal(["porcelain", "stoneware", "red_body"], together.ClayBodies);
+        await SendAsync(together);
+        Assert.All(created, t => Assert.Equal(TileTaskStage.InReview, f.GetAsync(t.Id).Result.Stage));
+        f.Db.ChangeTracker.Clear();
+
+        // One photo of each kind per set, from one person.
+        var full = await Assert.ThrowsAsync<ApiProblemException>(() => controller.Create(new CreateUploadRequest(null, "again.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            ExtraTaskIds: [stoneware.Id], SetId: set), CancellationToken.None));
+        Assert.Equal("set_full", full.Code);
+        var stranger = await Assert.ThrowsAsync<ApiProblemException>(() => As(f.Ben).Create(new CreateUploadRequest(null, "x.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            SetId: set), CancellationToken.None));
+        Assert.NotNull(stranger.Code);
+        f.Db.ChangeTracker.Clear();
+
+        // Both photos are checked; approving one approves the set.
+        foreach (var a in f.Db.ImageAssets) a.QualityStatus = QualityStatus.Passed;
+        foreach (var u in f.Db.Uploads) u.Status = UploadStatus.NeedsReview;
+        await f.Db.SaveChangesAsync();
+        f.Db.ChangeTracker.Clear();
+        var admin = new Glazion.Api.Controllers.AdminUploadsController(f.Db, storage, new ImageApprovalService(f.Db, new ImageIngestionService(f.Db), NullLogger<ImageApprovalService>.Instance))
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, f.Admin.Id.ToString()), new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "Admin")], "test"))
+                }
+            }
+        };
+        await admin.Approve(together.Id, null, CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal((ApprovalStatus.Approved, (Guid?)set), (a.ApprovalStatus, a.PhotoSetId)));
+        Assert.All(created, t => Assert.Equal(TileTaskStage.Approved, f.GetAsync(t.Id).Result.Stage));
+
+        // The decision can be changed, for the set as a whole: rejected instead, then approved again.
+        await admin.Reject(single.Id, new RejectUploadRequest("Wrong lighting"), CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal(ApprovalStatus.Rejected, a.ApprovalStatus));
+        await admin.Approve(single.Id, null, CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal(ApprovalStatus.Approved, a.ApprovalStatus));
+
+        // The library shows the set together, the tiles side by side first; the cover is that photo.
+        var library = new RecipeLibraryService(f.Db, storage);
+        var photos = (await library.GetRecipeByCodeAsync("A1-B1-1", CancellationToken.None)).Photos;
+        Assert.Equal([(true, set), (false, set)], photos.Select(p => (p.ClayBodies!.Count == 3, p.SetId!.Value)).ToArray());
+        Assert.NotNull(photos[1].BackUrl);
+    }
+
+    [Fact]
+    public async Task A_photo_carries_the_glaze_defect_chosen_in_capture_and_an_admin_corrects_it_for_the_set()
+    {
+        // Meeting 2026-11-22: a glaze defect drop-down in Capture (no defect, running, crazing, crawling, pinholing,
+        // shivering, blistering), so whoever sees the photo knows the recipe runs.
+        await using var f = await new Fixture().InitAsync();
+        var created = (await f.AssignAsync(f.Ada, [f.Celadon.Id], ["porcelain", "stoneware"])).Created;
+        foreach (var t in created) await f.ApprovedAsync(t.Id, f.Ada);
+        f.Db.ChangeTracker.Clear();
+        var storage = new MemoryStorage();
+        var controller = new Glazion.Api.Controllers.UploadsController(f.Db, storage, new ImageIngestionService(f.Db), new LabCodeService(f.Db), f.Tasks,
+            Options.Create(new UploadOptions()), Options.Create(new IngestionOptions()), NullLogger<Glazion.Api.Controllers.UploadsController>.Instance)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, f.Ada.Id.ToString())], "test"))
+                }
+            }
+        };
+        static T Value<T>(Microsoft.AspNetCore.Mvc.ActionResult<T> result) => result.Value ?? (T)((Microsoft.AspNetCore.Mvc.ObjectResult)result.Result!).Value!;
+        var porcelain = created.Single(t => t.ClayBody == "porcelain");
+        var stoneware = created.Single(t => t.ClayBody == "stoneware");
+        var set = Guid.NewGuid();
+
+        var bad = await Assert.ThrowsAsync<ApiProblemException>(() => controller.Create(new CreateUploadRequest(null, "f.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            SetId: set, GlazeDefect: "melting"), CancellationToken.None));
+        Assert.Equal(400, bad.Status);
+
+        var single = Value(await controller.Create(new CreateUploadRequest(null, "f.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            SetId: set, GlazeDefect: " Running ", DefectNote: "  Runs off the stoneware tile  "), CancellationToken.None));
+        var together = Value(await controller.Create(new CreateUploadRequest(null, "t.jpg", "image/jpeg", 1000, null, null, null, null, porcelain.Id,
+            ExtraTaskIds: [stoneware.Id], SetId: set, GlazeDefect: "running"), CancellationToken.None));
+        Assert.Equal(("running", "running"), (single.GlazeDefect, together.GlazeDefect));
+        Assert.Equal(("Runs off the stoneware tile", (string?)null), (single.DefectNote, together.DefectNote));
+        foreach (var u in new[] { single, together })
+        {
+            var presign = Value(await controller.Presign(u.Id, CancellationToken.None));
+            storage.Objects[presign.ObjectKey] = 1000;
+            Value(await controller.Complete(u.Id, null, CancellationToken.None));
+            f.Db.ChangeTracker.Clear();
+        }
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal("running", a.GlazeDefect));
+
+        // The admin sees crazing, not running: correcting one photo corrects the set.
+        var admin = new Glazion.Api.Controllers.AdminUploadsController(f.Db, storage, new ImageApprovalService(f.Db, new ImageIngestionService(f.Db), NullLogger<ImageApprovalService>.Instance));
+        await Assert.ThrowsAsync<ApiProblemException>(() => admin.SetGlazeDefect(single.Id, new SetGlazeDefectRequest(""), CancellationToken.None));
+        await admin.SetGlazeDefect(single.Id, new SetGlazeDefectRequest("Crazing"), CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.Uploads.ToListAsync(), u => Assert.Equal("crazing", u.GlazeDefect));
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal("crazing", a.GlazeDefect));
+        await admin.SetGlazeDefect(together.Id, new SetGlazeDefectRequest("No defect"), CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal(GlazeDefects.None, a.GlazeDefect));
+
+        // 2026-11-24: an optional note with the defect, by the photographer or an admin, for the set; the defect stays.
+        Assert.Equal("Runs off the stoneware tile", (await f.Db.ImageAssets.SingleAsync(a => a.UploadId == single.Id)).DefectNote);
+        await admin.SetGlazeDefect(together.Id, new SetGlazeDefectRequest(null, "Fine crazing on the red clay only"), CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.ImageAssets.ToListAsync(), a => Assert.Equal((GlazeDefects.None, "Fine crazing on the red clay only"), (a.GlazeDefect, a.DefectNote)));
+        await Assert.ThrowsAsync<ApiProblemException>(() => admin.SetGlazeDefect(single.Id, new SetGlazeDefectRequest(null, new string('x', 1001)), CancellationToken.None));
+        await Assert.ThrowsAsync<ApiProblemException>(() => admin.SetGlazeDefect(single.Id, new SetGlazeDefectRequest(null, null), CancellationToken.None));
+
+        // The No note list: photos sent or approved without a note; a blank note clears it and puts the set there.
+        Assert.Empty((await admin.List(null, null, null, null, CancellationToken.None, noNote: true)).Items);
+        await admin.SetGlazeDefect(single.Id, new SetGlazeDefectRequest(null, "  "), CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.Equal(2, (await admin.List(null, null, null, null, CancellationToken.None, noNote: true)).Items.Count);
+    }
+
+    [Fact]
+    public async Task An_admin_approves_several_photos_at_once_and_ones_still_being_checked_are_skipped()
+    {
+        // 2026-11-24: mass approve in Upload review. Each photo is approved as alone would be, its set with it.
+        await using var f = await new Fixture().InitAsync();
+        var created = (await f.AssignAsync(f.Ada, [f.Celadon.Id, f.Shino.Id], ["porcelain", "stoneware"])).Created;
+        foreach (var t in created) await f.ApprovedAsync(t.Id, f.Ada);
+        var set = Guid.NewGuid();
+        TileTask Task(Guid recipe, string body) => f.Db.TileTasks.Single(t => t.RecipeId == recipe && t.ClayBody == body);
+        (Upload Upload, ImageAsset Asset) Photo(TileTask task, Guid? setId, QualityStatus quality, List<string>? extra = null)
+        {
+            var id = Guid.CreateVersion7();
+            var upload = new Upload
+            {
+                Id = id, OwnerUserId = f.Ada.Id, RecipeId = task.RecipeId, ClayBody = task.ClayBody, TileTaskId = task.Id, SetId = setId, ExtraClayBodies = extra ?? [],
+                ObjectKey = $"k/{id:N}", OriginalFileName = "p.jpg", ContentType = "image/jpeg", DeclaredSizeBytes = 1, CreatedAt = DateTimeOffset.UtcNow,
+                Status = quality == QualityStatus.Pending ? UploadStatus.Validating : UploadStatus.NeedsReview
+            };
+            var asset = new ImageAsset
+            {
+                Id = Guid.CreateVersion7(), UploadId = id, SourceType = ImageSourceType.UserUpload, OriginalKey = upload.ObjectKey, DeclaredContentType = "image/jpeg",
+                QualityStatus = quality, ApprovalStatus = ApprovalStatus.Pending, ClayBody = task.ClayBody, PhotoSetId = setId
+            };
+            f.Db.Uploads.Add(upload);
+            f.Db.ImageAssets.Add(asset);
+            f.Db.RecipeImages.Add(new RecipeImage { RecipeId = task.RecipeId, ImageId = asset.Id });
+            return (upload, asset);
+        }
+        var front = Photo(Task(f.Celadon.Id, "porcelain"), set, QualityStatus.Passed);
+        var both = Photo(Task(f.Celadon.Id, "porcelain"), set, QualityStatus.Passed, ["stoneware"]);
+        var alone = Photo(Task(f.Shino.Id, "porcelain"), null, QualityStatus.Passed);
+        var checking = Photo(Task(f.Shino.Id, "stoneware"), null, QualityStatus.Pending);
+        await f.Db.SaveChangesAsync();
+        f.Db.ChangeTracker.Clear();
+        var admin = new Glazion.Api.Controllers.AdminUploadsController(f.Db, new MemoryStorage(), new ImageApprovalService(f.Db, new ImageIngestionService(f.Db), NullLogger<ImageApprovalService>.Instance))
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, f.Admin.Id.ToString()), new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "Admin")], "test"))
+                }
+            }
+        };
+
+        await Assert.ThrowsAsync<ApiProblemException>(() => admin.ApproveMany(new ApproveUploadsRequest([]), CancellationToken.None));
+        var result = (ApproveUploadsResponse)((Microsoft.AspNetCore.Mvc.ObjectResult)(await admin.ApproveMany(
+            new ApproveUploadsRequest([front.Upload.Id, alone.Upload.Id, checking.Upload.Id, both.Upload.Id]), CancellationToken.None)).Result!).Value!;
+        Assert.Equal(new[] { front.Upload.Id, both.Upload.Id, alone.Upload.Id }.Order(), result.Approved.Order());
+        Assert.Equal(checking.Upload.Id, Assert.Single(result.Skipped).UploadId);
+        f.Db.ChangeTracker.Clear();
+        var assets = await f.Db.ImageAssets.ToDictionaryAsync(a => a.Id);
+        Assert.Equal((ApprovalStatus.Approved, ApprovalStatus.Approved, ApprovalStatus.Approved, ApprovalStatus.Pending),
+            (assets[front.Asset.Id].ApprovalStatus, assets[both.Asset.Id].ApprovalStatus, assets[alone.Asset.Id].ApprovalStatus, assets[checking.Asset.Id].ApprovalStatus));
+    }
+
+    [Fact]
+    public async Task A_rejected_photo_rejects_its_set_so_it_is_taken_again()
+    {
+        await using var f = await new Fixture().InitAsync();
+        var created = (await f.AssignAsync(f.Ada, [f.Celadon.Id], ["porcelain", "stoneware"])).Created;
+        foreach (var t in created) await f.ApprovedAsync(t.Id, f.Ada);
+        var set = Guid.NewGuid();
+        var porcelain = created.Single(t => t.ClayBody == "porcelain");
+        var stoneware = created.Single(t => t.ClayBody == "stoneware");
+        Upload Photo(TileTask[] tiles) => new()
+        {
+            Id = Guid.CreateVersion7(), OwnerUserId = f.Ada.Id, RecipeId = f.Celadon.Id, ClayBody = tiles[0].ClayBody, TileTaskId = tiles[0].Id, SetId = set,
+            ExtraClayBodies = tiles.Skip(1).Select(t => t.ClayBody).ToList(), Tiles = tiles.Skip(1).Select(t => new TileTaskPhoto { TileTaskId = t.Id }).ToList(),
+            ObjectKey = $"k/{Guid.NewGuid():N}", OriginalFileName = "p.jpg", ContentType = "image/jpeg", DeclaredSizeBytes = 1, Status = UploadStatus.NeedsReview, CreatedAt = DateTimeOffset.UtcNow
+        };
+        var front = Photo([f.Db.TileTasks.Single(t => t.Id == porcelain.Id)]);
+        var both = Photo([f.Db.TileTasks.Single(t => t.Id == porcelain.Id), f.Db.TileTasks.Single(t => t.Id == stoneware.Id)]);
+        f.Db.Uploads.AddRange(front, both);
+        await f.Db.SaveChangesAsync();
+        f.Db.ChangeTracker.Clear();
+        var admin = new Glazion.Api.Controllers.AdminUploadsController(f.Db, new MemoryStorage(), new ImageApprovalService(f.Db, new ImageIngestionService(f.Db), NullLogger<ImageApprovalService>.Instance))
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                        [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, f.Admin.Id.ToString()), new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "Admin")], "test"))
+                }
+            }
+        };
+
+        await admin.Reject(front.Id, new RejectUploadRequest("Blurred"), CancellationToken.None);
+        f.Db.ChangeTracker.Clear();
+        Assert.All(await f.Db.Uploads.ToListAsync(), u => Assert.Equal((UploadStatus.Rejected, "Blurred"), (u.Status, u.ReviewNote)));
+        Assert.All(created, t => Assert.Equal(TileTaskStage.AwaitingPhoto, f.GetAsync(t.Id).Result.Stage));
+    }
+
     [Fact]
     public async Task A_photo_of_an_approved_tile_needs_no_capture_code_and_carries_the_back_of_the_tile()
     {
@@ -449,8 +772,8 @@ public sealed class RegisterBaseWithVariationsTests
     {
         await using var db = new GlazionDbContext(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("base-stages-" + Guid.NewGuid()).Options);
         var admin = new AppUser { Id = Guid.NewGuid(), Username = "admin", Role = UserRole.Admin, Status = AccountStatus.Active };
-        var ryan = new AppUser { Id = Guid.NewGuid(), Username = "ryan", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P05" };
-        var olivia = new AppUser { Id = Guid.NewGuid(), Username = "olivia", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P04" };
+        var ryan = new AppUser { Id = Guid.NewGuid(), Username = "ryan", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P5" };
+        var olivia = new AppUser { Id = Guid.NewGuid(), Username = "olivia", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "P4" };
         db.Users.AddRange(admin, ryan, olivia);
         await db.SaveChangesAsync();
         var labCodes = new LabCodeService(db);
@@ -472,15 +795,15 @@ public sealed class RegisterBaseWithVariationsTests
         {
             new("Cobalt Carbonate", null, 0.5, 0.5, null, null), new("Titanium Dioxide", "variable", 2, 1, 5, null), new("Chrome Oxide", "constant", null, null, null, 1)
         };
-        var cobaltTit = new RegisterBaseGlazeRequest("P05", null, "Cobalt Tit", null, [new MaterialRow("Alberta Slip", 25, "%"), new MaterialRow("Silica", 75, "%")], null, null, "6", "oxidation");
+        var cobaltTit = new RegisterBaseGlazeRequest("P5", null, "Cobalt Tit", null, [new MaterialRow("Alberta Slip", 25, "%"), new MaterialRow("Silica", 75, "%")], null, null, "6", "oxidation");
         var result = (RegisterBaseWithVariationsResponse)((Microsoft.AspNetCore.Mvc.ObjectResult)(await controller.RegisterBaseWithVariations(
             new RegisterBaseWithVariationsRequest(cobaltTit, null, null, null, new Glazion.Api.Experiments.BaseExperimentRequest(ryan.Id, 10, null, null, null, null, null, stages)),
             tasks, experiments, CancellationToken.None)).Result!).Value!;
 
-        Assert.Equal("P05-B1", result.Base.Code);
+        Assert.Equal("P5-B1", result.Base.Code);
         Assert.Empty(result.Variations); // the codes are given as each step starts
         var e = result.Experiment!;
-        Assert.Equal(("Cobalt Tit", "P05-B1", ryan.Id, 10), (e.Name, e.BaseCode, e.ParticipantUserId, e.CupCount));
+        Assert.Equal(("Cobalt Tit", "P5-B1", ryan.Id, 10), (e.Name, e.BaseCode, e.ParticipantUserId, e.CupCount));
         Assert.Equal(["Cobalt Carbonate", "Titanium Dioxide", "Chrome Oxide"], e.Stages.Select(s => s.Material));
         Assert.Equal((0, 3), (e.Progress.StepsDone, e.Progress.StepsTotal)); // one round per stage
         Assert.Equal(e.Id, Assert.Single(await experiments.ListAsync(null, false, CancellationToken.None, "p05-b1")).Id);
@@ -495,7 +818,7 @@ public sealed class RegisterBaseWithVariationsTests
         await experiments.CancelStepAsync(e.Id, olivia.Id, false, CancellationToken.None);
 
         // Deleting the base takes its experiment from the participant; restoring brings it back.
-        var baseGlaze = await db.BaseGlazes.SingleAsync(b => b.Code == "P05-B1");
+        var baseGlaze = await db.BaseGlazes.SingleAsync(b => b.Code == "P5-B1");
         await labCodes.DeleteBaseAsync(baseGlaze, admin.Id, CancellationToken.None);
         Assert.Empty(await experiments.ListAsync(olivia.Id, false, CancellationToken.None));
         await labCodes.RestoreBaseAsync(baseGlaze, admin.Id, CancellationToken.None);
@@ -513,7 +836,7 @@ public sealed class RegisterBaseWithVariationsTests
     {
         await using var db = new GlazionDbContext(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("base-flow-" + Guid.NewGuid()).Options);
         var admin = new AppUser { Id = Guid.NewGuid(), Username = "admin", Role = UserRole.Admin, Status = AccountStatus.Active };
-        var ada = new AppUser { Id = Guid.NewGuid(), Username = "ada", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "A01" };
+        var ada = new AppUser { Id = Guid.NewGuid(), Username = "ada", Role = UserRole.User, Status = AccountStatus.Active, ParticipantCode = "A1" };
         db.Users.AddRange(admin, ada);
         await db.SaveChangesAsync();
         var tasks = new TileTaskService(db, Options.Create(new IngestionOptions()), NullLogger<TileTaskService>.Instance);
@@ -537,33 +860,33 @@ public sealed class RegisterBaseWithVariationsTests
             new RegisterBaseWithVariationsRequest(bamboo, null, [Iron(1), Iron(2), Iron(3)], new AssignVariationsRequest(ada.Id, ["porcelain"], due, "Dip, two coats")),
             tasks, experiments, CancellationToken.None)).Result!).Value!;
 
-        Assert.Equal("A01-B1", result.Base.Code);
-        Assert.Equal(["A01-B1-001", "A01-B1-002", "A01-B1-003"], result.Variations.Select(v => v.Code));
+        Assert.Equal("A1-B1", result.Base.Code);
+        Assert.Equal(["A1-B1-1", "A1-B1-2", "A1-B1-3"], result.Variations.Select(v => v.Code));
         Assert.Equal(3, result.Assigned!.Created.Count);
         Assert.All(result.Assigned.Created, t => Assert.Equal(("porcelain", ada.Id, (DateOnly?)due), (t.ClayBody, t.AssignedUserId, t.DueOn)));
 
         // A second series on the same base, without assigning: numbered on from the first.
         var more = (RegisterBaseWithVariationsResponse)((Microsoft.AspNetCore.Mvc.ObjectResult)(await controller.RegisterBaseWithVariations(
             new RegisterBaseWithVariationsRequest(null, "a01-b1", [Iron(4)], null), tasks, experiments, CancellationToken.None)).Result!).Value!;
-        Assert.Equal("A01-B1-004", Assert.Single(more.Variations).Code);
+        Assert.Equal("A1-B1-4", Assert.Single(more.Variations).Code);
         Assert.Null(more.Assigned);
 
         // The Recipes page: "bamboo" finds the base's variations, each with who has it and how far it has got.
         Task<PagedResult<RecipeDto>> List(string? search = null, Guid? user = null, bool? assigned = null, TileTaskStage? stage = null) =>
             controller.Recipes(null, null, null, search, null, user, assigned, stage, null, tasks, CancellationToken.None);
         var bambooRecipes = await List("bamboo");
-        Assert.Equal(["A01-B1-004", "A01-B1-003", "A01-B1-002", "A01-B1-001"], bambooRecipes.Items.Select(r => r.Code));
+        Assert.Equal(["A1-B1-4", "A1-B1-3", "A1-B1-2", "A1-B1-1"], bambooRecipes.Items.Select(r => r.Code));
         Assert.All(bambooRecipes.Items, r => Assert.Equal("Bamboo", r.BaseName));
-        var first = bambooRecipes.Items.Single(r => r.Code == "A01-B1-001");
+        var first = bambooRecipes.Items.Single(r => r.Code == "A1-B1-1");
         Assert.Equal(("ada", TileTaskStage.Assigned, "porcelain"), (first.Tasks![0].AssignedUsername, first.Tasks[0].Stage, first.Tasks[0].ClayBody));
-        Assert.Empty(bambooRecipes.Items.Single(r => r.Code == "A01-B1-004").Tasks!);
-        Assert.Equal(["A01-B1-004"], (await List(assigned: false)).Items.Select(r => r.Code));
+        Assert.Empty(bambooRecipes.Items.Single(r => r.Code == "A1-B1-4").Tasks!);
+        Assert.Equal(["A1-B1-4"], (await List(assigned: false)).Items.Select(r => r.Code));
         Assert.Equal(3, (await List(user: ada.Id)).Items.Count);
         Assert.Equal(3, (await List(stage: TileTaskStage.Assigned)).Items.Count);
         Assert.Empty((await List(stage: TileTaskStage.Approved)).Items);
 
         // Either a new base or an existing one, and nothing to assign without variations.
-        await Assert.ThrowsAsync<ApiProblemException>(() => controller.RegisterBaseWithVariations(new RegisterBaseWithVariationsRequest(bamboo, "A01-B1", null, null), tasks, experiments, CancellationToken.None));
-        await Assert.ThrowsAsync<ApiProblemException>(() => controller.RegisterBaseWithVariations(new RegisterBaseWithVariationsRequest(null, "A01-B1", [], new AssignVariationsRequest(ada.Id, null, null, null)), tasks, experiments, CancellationToken.None));
+        await Assert.ThrowsAsync<ApiProblemException>(() => controller.RegisterBaseWithVariations(new RegisterBaseWithVariationsRequest(bamboo, "A1-B1", null, null), tasks, experiments, CancellationToken.None));
+        await Assert.ThrowsAsync<ApiProblemException>(() => controller.RegisterBaseWithVariations(new RegisterBaseWithVariationsRequest(null, "A1-B1", [], new AssignVariationsRequest(ada.Id, null, null, null)), tasks, experiments, CancellationToken.None));
     }
 }

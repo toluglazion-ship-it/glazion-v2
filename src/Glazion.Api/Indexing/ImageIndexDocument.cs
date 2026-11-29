@@ -95,7 +95,10 @@ public static class ImageIndexDocumentBuilder
         if (asset.ConeMax is { } coneMax) metadata[VectorMetadataKeys.ConeMax] = (double)coneMax;
         if (!string.IsNullOrWhiteSpace(asset.Atmosphere)) metadata[VectorMetadataKeys.Atmosphere] = asset.Atmosphere.ToLowerInvariant();
         // Metadata only, not canonical text: recording a clay body refreshes the vector without a new embedding.
-        if (!string.IsNullOrWhiteSpace(asset.ClayBody)) metadata[VectorMetadataKeys.ClayBody] = asset.ClayBody;
+        // Several tiles in one photo: every clay body, as a list ($in matches any of them).
+        var clayBodies = asset.ClayBodies();
+        if (clayBodies.Count == 1) metadata[VectorMetadataKeys.ClayBody] = clayBodies[0];
+        else if (clayBodies.Count > 1) metadata[VectorMetadataKeys.ClayBody] = clayBodies.ToList();
         if (chemistry is not null) metadata[VectorMetadataKeys.ChemistryCompleteness] = Math.Round(chemistry.Completeness, 4);
         if (labels.TryGetValue("surface", out var surface)) metadata[VectorMetadataKeys.Surface] = surface.ToLowerInvariant();
         if (labels.TryGetValue("opacity", out var opacity)) metadata[VectorMetadataKeys.Opacity] = opacity.ToLowerInvariant();

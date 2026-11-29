@@ -110,7 +110,7 @@ public sealed class RecipeImageSearchServiceTests
         public InMemoryVectorIndex Index { get; } = new();
         public HashingTextEmbeddingProvider Embeddings { get; } = new(Options.Create(new EmbeddingOptions()));
         public AppUser Admin { get; } = new() { Id = Guid.NewGuid(), Username = "admin", Role = UserRole.Admin };
-        public AppUser User { get; } = new() { Id = Guid.NewGuid(), Username = "potter", Role = UserRole.User, ParticipantCode = "A03" };
+        public AppUser User { get; } = new() { Id = Guid.NewGuid(), Username = "potter", Role = UserRole.User, ParticipantCode = "A3" };
         public RetrievalOptions Retrieval { get; } = new();
 
         public RecipeImageSearchService Service() => new(Db, Index, Embeddings, new FakeStorage(), Options.Create(Retrieval), Options.Create(new IngestionOptions()), new ChemistryDataProvider(TestChemistry.Data()), NullLogger<RecipeImageSearchService>.Instance);
@@ -120,12 +120,14 @@ public sealed class RecipeImageSearchServiceTests
 
         public async Task InitAsync() { Db.Users.AddRange(Admin, User); await Db.SaveChangesAsync(); }
 
-        public async Task<ImageAsset> AddImageAsync(string? umfJson, string variant = "white", decimal? cone = 6, string? atmosphere = "oxidation", string labels = """{"surface":"glossy","colourFamily":"blue"}""", bool index = true, string? recipeCode = null, string? clayBody = null)
+        public async Task<ImageAsset> AddImageAsync(string? umfJson, string variant = "white", decimal? cone = 6, string? atmosphere = "oxidation", string labels = """{"surface":"glossy","colourFamily":"blue"}""", bool index = true, string? recipeCode = null, string? clayBody = null,
+            Guid? setId = null, List<string>? extraClayBodies = null, string? backKey = null, string? glazeDefect = null)
         {
             var asset = new ImageAsset
             {
                 Id = Guid.CreateVersion7(), SourceType = ImageSourceType.Import, ImportRecordId = Guid.NewGuid(), OriginalKey = $"prod/originals/default/imports/b/{Guid.NewGuid():N}/source.jpg",
                 DeclaredContentType = "image/jpeg", DeclaredSizeBytes = 1, TileVariantKey = variant, ConeMin = cone, ConeMax = cone, Atmosphere = atmosphere, LabelsJson = labels, ClayBody = clayBody,
+                PhotoSetId = setId, ExtraClayBodies = extraClayBodies ?? [], BackKey = backKey, GlazeDefect = glazeDefect,
                 QualityStatus = QualityStatus.Passed, ApprovalStatus = ApprovalStatus.Approved, SourceVersion = 2, ChemistryStatus = ChemistryStatus.Missing
             };
             if (umfJson is not null)
@@ -222,6 +224,39 @@ public sealed class RecipeImageSearchServiceTests
 
         var bad = await Assert.ThrowsAsync<ApiProblemException>(() => service.SearchAsync(UmfQuery(BlueUmf, filters: new SearchFiltersInput(null, null, null, null, ["earthenware"])), f.AsUser, null, CancellationToken.None));
         Assert.Equal(400, bad.Status);
+    }
+
+    [Fact]
+    public async Task A_photo_set_is_one_result_led_by_the_tiles_together_and_found_by_any_of_its_clay_bodies()
+    {
+        // Meeting 2026-11-18: the tiles side by side in one photo, and the porcelain alone, front and back.
+        await using var f = new Fixture(); await f.InitAsync();
+        var set = Guid.NewGuid();
+        var porcelain = await f.AddImageAsync(BlueUmf, clayBody: "porcelain", setId: set, backKey: "prod/uploads/back.jpg");
+        var together = await f.AddImageAsync(BlueUmf, clayBody: "porcelain", setId: set, extraClayBodies: ["stoneware", "red_body"], glazeDefect: "running");
+        var alone = await f.AddImageAsync(BlueUmf, clayBody: "porcelain");
+        var service = f.Service();
+
+        // Stoneware and red clay are only in the photo of the tiles together, and find it; the result still swipes to
+        // the porcelain's front and back.
+        foreach (var body in new[] { "stoneware", "red_body" })
+        {
+            var found = await service.SearchAsync(UmfQuery(BlueUmf, filters: new SearchFiltersInput(null, null, null, null, [body])), f.AsUser, null, CancellationToken.None);
+            var item = Assert.Single(found.Items);
+            Assert.Equal(together.Id, item.ImageId);
+            Assert.Equal(["porcelain", "stoneware", "red_body"], item.Tile.ClayBodies);
+            Assert.Equal("running", item.Tile.GlazeDefect);
+            Assert.Equal([("together", together.Id), ("front", porcelain.Id), ("back", porcelain.Id)], item.Photos!.Select(p => (p.Kind, p.ImageId)).ToArray());
+            Assert.Equal(["porcelain", "stoneware", "red_body"], item.Photos![0].ClayBodies);
+            Assert.Equal(["porcelain"], item.Photos![1].ClayBodies);
+        }
+
+        // Porcelain is in both photos of the set: still one result, led by the tiles together; the photo taken alone is its own.
+        var porcelainOnly = await service.SearchAsync(UmfQuery(BlueUmf, filters: new SearchFiltersInput(null, null, null, null, ["porcelain"])), f.AsUser, null, CancellationToken.None);
+        Assert.Equal(2, porcelainOnly.Items.Count);
+        Assert.Equal(together.Id, porcelainOnly.Items.Single(x => x.ImageId != alone.Id).ImageId);
+        Assert.Equal([1, 2], porcelainOnly.Items.Select(x => x.Rank).ToArray());
+        Assert.Equal([("front", alone.Id)], porcelainOnly.Items.Single(x => x.ImageId == alone.Id).Photos!.Select(p => (p.Kind, p.ImageId)).ToArray());
     }
 
     [Fact]
@@ -354,16 +389,16 @@ public sealed class RecipeImageSearchServiceTests
     public async Task Results_name_their_recipe_and_older_saved_runs_get_the_name_on_read()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var image = await f.AddImageAsync(BlueUmf, recipeCode: "A03-B1-001");
-        var recipe = await f.Db.Recipes.SingleAsync(x => x.Code == "A03-B1-001");
+        var image = await f.AddImageAsync(BlueUmf, recipeCode: "A3-B1-1");
+        var recipe = await f.Db.Recipes.SingleAsync(x => x.Code == "A3-B1-1");
         recipe.Name = "Absence ∆10 · Lab 1 · Without Colorants";
-        var baseGlaze = new BaseGlaze { Id = Guid.CreateVersion7(), OwnerUserId = f.User.Id, ParticipantCode = "A03", BaseNumber = 1, Code = "A03-B1", Name = "Absence ∆10 base" };
+        var baseGlaze = new BaseGlaze { Id = Guid.CreateVersion7(), OwnerUserId = f.User.Id, ParticipantCode = "A3", BaseNumber = 1, Code = "A3-B1", Name = "Absence ∆10 base" };
         f.Db.BaseGlazes.Add(baseGlaze); recipe.BaseGlazeId = baseGlaze.Id; await f.Db.SaveChangesAsync();
         var service = f.Service();
         var run = await service.SearchAsync(UmfQuery(BlueUmf) with { IncludeRecipeMetadata = true }, f.AsUser, null, CancellationToken.None);
         Assert.Equal("Absence ∆10 · Lab 1 · Without Colorants", run.Items[0].Source.RecipeName);
-        Assert.Equal("A03-B1", run.Items[0].Source.BaseCode);                  // opens the recipe section on the base
-        Assert.Equal("A03-B1", run.ClosestMatch!.Source.BaseCode);
+        Assert.Equal("A3-B1", run.Items[0].Source.BaseCode);                  // opens the recipe section on the base
+        Assert.Equal("A3-B1", run.ClosestMatch!.Source.BaseCode);
         var hidden = await service.SearchAsync(UmfQuery(BlueUmf), f.AsUser, null, CancellationToken.None);
         Assert.Null(hidden.Items[0].Source.BaseCode);                          // image_only keeps the recipe out
 
@@ -376,7 +411,7 @@ public sealed class RecipeImageSearchServiceTests
         await f.Db.SaveChangesAsync();
         var again = await service.GetAsync(run.SearchId, f.AsUser, CancellationToken.None);
         Assert.Equal("Absence ∆10 · Lab 1 · Renamed", again!.Items[0].Source.RecipeName);
-        Assert.Equal("A03-B1", again.Items[0].Source.BaseCode);
+        Assert.Equal("A3-B1", again.Items[0].Source.BaseCode);
     }
 
     [Fact]
@@ -401,27 +436,27 @@ public sealed class RecipeImageSearchServiceTests
     public async Task Recipe_queries_use_the_pinned_snapshot_and_refuse_recipes_without_chemistry()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var image = await f.AddImageAsync(BlueUmf, recipeCode: "A03-B1-001");
+        var image = await f.AddImageAsync(BlueUmf, recipeCode: "A3-B1-1");
         var service = f.Service();
         var byCode = await service.SearchAsync(new RecipeImageSearchRequest(new SearchQueryInput("recipe", null, null, null, null, null, "a03-b1-001", null, null), new SearchFiringInput(6, 6, "oxidation", false), null, 12, true), f.AsUser, null, CancellationToken.None);
         Assert.Equal(image.Id, byCode.Items[0].ImageId);
-        Assert.Equal("A03-B1-001", byCode.Query.RecipeCode);
+        Assert.Equal("A3-B1-1", byCode.Query.RecipeCode);
         Assert.Equal("recipe", byCode.Items[0].Source.MetadataVisibility);                                 // imported corpus recipe is visible
-        Assert.Equal("A03-B1-001", byCode.Items[0].Source.RecipeCode);
+        Assert.Equal("A3-B1-1", byCode.Items[0].Source.RecipeCode);
         Assert.Equal("r", byCode.Items[0].Source.RecipeName);                                                // the fixture's recipe name
 
-        var bare = new Recipe { Id = Guid.CreateVersion7(), Name = "coded, no UMF yet", OwnerUserId = f.User.Id, Code = "A03-B1-002" };
+        var bare = new Recipe { Id = Guid.CreateVersion7(), Name = "coded, no UMF yet", OwnerUserId = f.User.Id, Code = "A3-B1-2" };
         f.Db.Recipes.Add(bare); await f.Db.SaveChangesAsync();
         var ex = await Assert.ThrowsAsync<ApiProblemException>(() => service.SearchAsync(new RecipeImageSearchRequest(new SearchQueryInput("recipe", null, null, null, null, bare.Id, null, null, null), null, null, 12, false), f.AsUser, null, CancellationToken.None));
         Assert.Equal(("recipe_chemistry_unavailable", 422), (ex.Code, ex.Status));
 
         // Recipes are system scoped: another participant's recipe is searchable by anyone signed in, and one that has
         // materials but no stored snapshot is calculated for the search (nothing is stored).
-        var someoneElses = new Recipe { Id = Guid.CreateVersion7(), Name = "another participant's", OwnerUserId = Guid.NewGuid(), Code = "A04-B1-001",
+        var someoneElses = new Recipe { Id = Guid.CreateVersion7(), Name = "another participant's", OwnerUserId = Guid.NewGuid(), Code = "A4-B1-1",
             RecipeJson = """{"full":[{"rawName":"Custer Feldspar","amount":40,"unit":"%"},{"rawName":"Silica","amount":30,"unit":"%"},{"rawName":"Vapenec Whiting","amount":20,"unit":"%"},{"rawName":"Kaolin","amount":10,"unit":"%"}]}""" };
         f.Db.Recipes.Add(someoneElses); await f.Db.SaveChangesAsync();
-        var theirs = await service.SearchAsync(new RecipeImageSearchRequest(new SearchQueryInput("recipe", null, null, null, null, null, "A04-B1-001", null, null), null, null, 12, false), f.AsUser, null, CancellationToken.None);
-        Assert.Equal("A04-B1-001", theirs.Query.RecipeCode);
+        var theirs = await service.SearchAsync(new RecipeImageSearchRequest(new SearchQueryInput("recipe", null, null, null, null, null, "A4-B1-1", null, null), null, null, 12, false), f.AsUser, null, CancellationToken.None);
+        Assert.Equal("A4-B1-1", theirs.Query.RecipeCode);
         Assert.True(theirs.Query.Umf!["SiO2"] > 0);
         Assert.Contains("calculated_for_this_search", theirs.Warnings);
         Assert.Empty(f.Db.RecipeCalculationResults.Where(x => x.RecipeId == someoneElses.Id));
@@ -504,7 +539,7 @@ public sealed class SearchVisibilityTests
         new SearchScoreBreakdown(0.95, 1, 0.6, null, 0.97, 0.04, 1, 0.5, 0.7, 0.9),
         ["silica", "alumina", "fluxBalance", "cone", "atmosphere", "colourants"],
         new SearchTileSummary("white", "glossy", null, "blue"), new SearchFiringSummary(6, 6, "oxidation"),
-        new SearchSourceSummary("recipe", null, "A01-B1-001", "full"),
+        new SearchSourceSummary("recipe", null, "A1-B1-1", "full"),
         ["Tile chemistry is a supplied UMF, not calculated from verified materials.", "Firing atmosphere was not recorded for this tile.",
          "Tile chemistry does not report Li2O from the query; unmeasured is not treated as zero."]);
 
@@ -521,7 +556,7 @@ public sealed class SearchVisibilityTests
         var admin = SearchVisibility.ForViewer(response, isAdmin: true);
 
         var tile = Assert.Single(user.Items);
-        Assert.Equal((0.91, "high", "A01-B1-001"), (tile.Score, tile.ConfidenceBand, tile.Source.RecipeCode)); // the match itself stays
+        Assert.Equal((0.91, "high", "A1-B1-1"), (tile.Score, tile.ConfidenceBand, tile.Source.RecipeCode)); // the match itself stays
         Assert.Null(user.Query.Umf);
         Assert.All(new double?[] { tile.ScoreBreakdown.ChemistrySimilarity, tile.ScoreBreakdown.ChemistryCosine, tile.ScoreBreakdown.FiringCompatibility }, Assert.Null);
         Assert.Equal(["cone", "atmosphere", "colourants"], tile.MatchedFields);

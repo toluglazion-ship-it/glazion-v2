@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace Glazion.Api.Controllers;
 
 /// <summary>
-/// Capture by code (docs/features/tile-tasks.md): anyone, participant or admin, snaps a tile, types the code written on it, and
+/// Capture by code (docs/tile-tasks.md): anyone, participant or admin, snaps a tile, types the code written on it, and
 /// picks which of its tiles (clay bodies) it is. The photo is then sent with that tile's taskId.
 /// </summary>
 [ApiController]

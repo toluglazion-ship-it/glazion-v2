@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Copies the client's calculator data into the backend so both compute identical UMF results.
 //
-//   node tools/sync-chemistry-data.mjs <path-to-frontend-checkout>
+//   node tools/sync-chemistry-data.mjs <path-to-Realdiamond/glazion-checkout>
 //
 // Writes:
 //   src/Glazion.Api/ChemistryData/oxides.json        (generated from packages/chemistry/src/oxides.ts)

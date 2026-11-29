@@ -172,12 +172,16 @@ public sealed class RecipeImageSearchService(
         ChemistryData? data = chemistry.TryGet(out var loaded, out _) ? loaded : null;
         var curation = chemistry.Curation;
         var scored = eligible.Select(a => Score(a, query, textScores.TryGetValue(a.Id, out var t) ? t : null, requester, data, curation)).ToList();
+        // One result per photo set (the tiles together, the single tile front and back), led by the photo of the tiles
+        // together; the others are swiped to (SearchResultItem.Photos).
         var ordered = scored.Where(x => x.Item.Score >= _options.MinimumConfidence)
             .OrderByDescending(x => x.Item.Score)
+            .ThenByDescending(x => x.SeveralTiles)
             .ThenByDescending(x => x.VerifiedRecipe)
             .ThenByDescending(x => x.QualityPassed)
             .ThenByDescending(x => x.Item.ScoreBreakdown.ChemistryCoverage ?? 0)
             .ThenBy(x => x.Item.ImageId)
+            .GroupBy(x => x.SetKey).Select(g => g.First())
             .Select((x, i) => x with { Item = x.Item with { Rank = i + 1 } })
             .ToList();
         var ranked = ordered.Take(query.TopK).Select(x => x.Item).ToList();
@@ -374,7 +378,7 @@ public sealed class RecipeImageSearchService(
             Recipe? recipe = null;
             if (request.Query!.RecipeId is { } id) recipe = await db.Recipes.AsNoTracking().Include(x => x.BaseGlaze).SingleOrDefaultAsync(x => x.Id == id && x.IsActive, cancellationToken);
             else if (LabCode.NormalizeRecipe(request.Query.RecipeCode) is { } code) recipe = await db.Recipes.AsNoTracking().Include(x => x.BaseGlaze).SingleOrDefaultAsync(x => x.Code == code && x.IsActive, cancellationToken);
-            else errors["query.recipeId"] = ["Provide query.recipeId or a lab code in query.recipeCode (e.g. A03-B2-009)."];
+            else errors["query.recipeId"] = ["Provide query.recipeId or a lab code in query.recipeCode (e.g. U1-B2-9)."];
 
             if (errors.Count == 0)
             {
@@ -478,7 +482,7 @@ public sealed class RecipeImageSearchService(
     private static bool PassesHardFilters(ImageAsset asset, CanonicalQuery query, decimal coneTolerance)
     {
         if (query.TileVariants.Count > 0 && !query.TileVariants.Contains(asset.TileVariantKey, StringComparer.OrdinalIgnoreCase)) return false;
-        if (query.ClayBodies.Count > 0 && (asset.ClayBody is null || !query.ClayBodies.Contains(asset.ClayBody, StringComparer.Ordinal))) return false;
+        if (query.ClayBodies.Count > 0 && !asset.ClayBodies().Any(c => query.ClayBodies.Contains(c, StringComparer.Ordinal))) return false;
         if (!query.Strict) return true;
         if (query.Firing.ConeMin is { } min && query.Firing.ConeMax is { } max)
         {
@@ -494,7 +498,8 @@ public sealed class RecipeImageSearchService(
     // ---- Ranking (plan §11.5) ----
 
     /// <summary>GroupKey is the image's primary recipe (or the image itself), used only to pick one suggestion per recipe.</summary>
-    private sealed record Scored(SearchResultItem Item, bool VerifiedRecipe, bool QualityPassed, Guid GroupKey);
+    /// <param name="SetKey">The photo set the image is in (or the image alone): a set is one result.</param>
+    private sealed record Scored(SearchResultItem Item, bool VerifiedRecipe, bool QualityPassed, Guid GroupKey, Guid SetKey, bool SeveralTiles);
 
     private Scored Score(ImageAsset asset, CanonicalQuery query, double? textSimilarity, SearchRequester requester, ChemistryData? data, MaterialCuration curation)
     {
@@ -607,10 +612,10 @@ public sealed class RecipeImageSearchService(
         var item = new SearchResultItem(0, ResultTypeRealTile, asset.Id, null, null, Math.Round(score, 4), band,
             new SearchScoreBreakdown(R(chemistry?.Similarity), R(firing.Score), R(labelOrText), imageSimilarity, R(chemistry?.Cosine), R(chemistry?.Distance), R(chemistry?.Coverage), R(textSimilarity), R(labelMatch), R(colourant)),
             matched.Distinct().ToList(),
-            new SearchTileSummary(asset.TileVariantKey, labels.GetValueOrDefault("surface"), labels.GetValueOrDefault("opacity"), labels.GetValueOrDefault("colourFamily"), asset.ClayBody),
+            new SearchTileSummary(asset.TileVariantKey, labels.GetValueOrDefault("surface"), labels.GetValueOrDefault("opacity"), labels.GetValueOrDefault("colourFamily"), asset.ClayBody, asset.ClayBodies(), asset.GlazeDefect),
             new SearchFiringSummary(asset.ConeMin, asset.ConeMax, asset.Atmosphere),
             source, limitations);
-        return new Scored(item, primary?.Verified == true, asset.QualityStatus == QualityStatus.Passed, primary?.RecipeId ?? asset.Id);
+        return new Scored(item, primary?.Verified == true, asset.QualityStatus == QualityStatus.Passed, primary?.RecipeId ?? asset.Id, asset.PhotoSetId ?? asset.Id, asset.ShowsSeveralTiles);
     }
 
     // ---- Persistence and URLs ----
@@ -659,6 +664,12 @@ public sealed class RecipeImageSearchService(
         var ids = items.Select(x => x.ImageId).ToList();
         var assets = await db.ImageAssets.AsNoTracking().Include(x => x.Recipes).ThenInclude(x => x.Recipe).ThenInclude(x => x!.BaseGlaze)
             .Where(x => ids.Contains(x.Id)).ToDictionaryAsync(x => x.Id, cancellationToken);
+        // The other photos of each result's set, as searchable as the result itself.
+        var setIds = assets.Values.Where(x => x.PhotoSetId is not null).Select(x => x.PhotoSetId!.Value).Distinct().ToList();
+        var bySet = setIds.Count == 0 ? [] : (await db.ImageAssets.AsNoTracking()
+                .Where(x => x.PhotoSetId != null && setIds.Contains(x.PhotoSetId.Value) && x.ApprovalStatus == ApprovalStatus.Approved && x.QualityStatus != QualityStatus.Failed)
+                .ToListAsync(cancellationToken))
+            .GroupBy(x => x.PhotoSetId!.Value).ToDictionary(g => g.Key, g => g.OrderBy(x => x.CreatedAt).ThenBy(x => x.Id).ToList());
         var result = new List<SearchResultItem>(items.Count);
         foreach (var item in items)
         {
@@ -672,9 +683,28 @@ public sealed class RecipeImageSearchService(
             var source = item.Source;
             if (source is { MetadataVisibility: "recipe", RecipeId: { } recipeId } && asset.Recipes.FirstOrDefault(x => x.RecipeId == recipeId)?.Recipe is { } recipe)
                 source = source with { RecipeName = source.RecipeName ?? NameOrNull(recipe.Name), BaseCode = recipe.BaseGlaze?.Code };
-            result.Add(item with { DisplayUrl = display, ThumbnailUrl = thumbnail, Source = source });
+            var members = asset.PhotoSetId is { } setId && bySet.TryGetValue(setId, out var set) ? set : [asset];
+            if (!members.Any(x => x.Id == asset.Id)) members = [asset, .. members];
+            result.Add(item with { DisplayUrl = display, ThumbnailUrl = thumbnail, Source = source, Photos = await PhotosAsync(members, code, cancellationToken) });
         }
         return result;
+    }
+
+    /// <summary>
+    /// A result's photos in the order they are swiped (meeting 2026-11-18): the tiles together, then each single tile's
+    /// front and its back. Backs are not searched, only shown.
+    /// </summary>
+    private async Task<IReadOnlyList<SearchPhoto>> PhotosAsync(IReadOnlyList<ImageAsset> members, string? code, CancellationToken cancellationToken)
+    {
+        var photos = new List<SearchPhoto>();
+        foreach (var asset in members.OrderByDescending(x => x.ShowsSeveralTiles))
+        {
+            var (display, thumbnail) = await TilePhotoUrls.SignAsync(storage, asset, code, cancellationToken);
+            photos.Add(new SearchPhoto(asset.ShowsSeveralTiles ? "together" : "front", asset.Id, display, thumbnail, asset.ClayBodies()));
+            if (await TilePhotoUrls.BackAsync(storage, asset, code, cancellationToken) is { } back)
+                photos.Add(new SearchPhoto("back", asset.Id, back, back, asset.ClayBodies()));
+        }
+        return photos;
     }
 
     // ---- Helpers ----

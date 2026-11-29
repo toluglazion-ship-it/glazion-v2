@@ -68,7 +68,15 @@ public sealed record SearchResultItem(
     SearchTileSummary Tile,
     SearchFiringSummary Firing,
     SearchSourceSummary Source,
-    IReadOnlyList<string> Limitations);
+    IReadOnlyList<string> Limitations,
+    IReadOnlyList<SearchPhoto>? Photos = null);
+
+/// <summary>
+/// The photos to swipe through for one result, in order (meeting 2026-11-18): the tiles side by side first, then the
+/// single tile's front, then its back. kind: "together", "front" or "back". clayBodies: the tiles in that photo, left
+/// to right. A result of a photo taken on its own has its front, and its back when one was sent.
+/// </summary>
+public sealed record SearchPhoto(string Kind, Guid ImageId, Uri DisplayUrl, Uri ThumbnailUrl, IReadOnlyList<string> ClayBodies);
 
 /// <summary>The four ranked dimensions plus the components behind them, so rank changes are diagnosable (plan §11.5).</summary>
 public sealed record SearchScoreBreakdown(
@@ -76,7 +84,12 @@ public sealed record SearchScoreBreakdown(
     double? ChemistryCosine, double? ChemistryDistance, double? ChemistryCoverage, double? TextSimilarity, double? LabelMatch,
     double? ColourantSimilarity = null);
 
-public sealed record SearchTileSummary(string Variant, string? Surface, string? Opacity, string? ColourFamily, string? ClayBody = null);
+/// <summary>
+/// clayBodies: every tile body in the photo when several tiles were taken together, left to right; clayBody is the first.
+/// glazeDefect: none, running, crazing, crawling, pinholing, shivering or blistering; null when not recorded.
+/// </summary>
+public sealed record SearchTileSummary(string Variant, string? Surface, string? Opacity, string? ColourFamily, string? ClayBody = null, IReadOnlyList<string>? ClayBodies = null,
+    string? GlazeDefect = null);
 public sealed record SearchFiringSummary(decimal? ConeMin, decimal? ConeMax, string? Atmosphere);
 /// <summary>MetadataVisibility is "image_only" unless the requester may see the linked recipe and asked for it.
 /// RecipeName is the recipe's name, so a result can be told apart without a lab code; null with "image_only" or a blank name.

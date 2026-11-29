@@ -1,3 +1,4 @@
+using Glazion.Api.Chemistry;
 using Glazion.Api.Data;
 using Glazion.Api.Domain;
 using Glazion.Api.Indexing;
@@ -17,7 +18,11 @@ public sealed record ApprovalOutcome(bool Succeeded, int StatusCode, string? Err
 /// Approval is gated on validation, may attach and verify a recipe, bumps SourceVersion, mirrors the state onto
 /// the Upload row when there is one, and enqueues the index sync in the same transaction (IMAGE-06).
 /// </summary>
-public sealed class ImageApprovalService(GlazionDbContext db, IImageIngestionService ingestion, ILogger<ImageApprovalService> logger)
+/// <remarks>
+/// A photo of a recipe whose chemistry was never calculated (a lab variation, usually) has it calculated on approval,
+/// so the photo is indexed with chemistry and a search by recipe or UMF ranks it on that, not on text alone.
+/// </remarks>
+public sealed class ImageApprovalService(GlazionDbContext db, IImageIngestionService ingestion, ILogger<ImageApprovalService> logger, UmfCalculationService? umf = null)
 {
     public async Task<ApprovalOutcome> ApproveAsync(ImageAsset asset, Guid adminId, Guid? recipeId, string? note, CancellationToken cancellationToken)
     {
@@ -63,7 +68,30 @@ public sealed class ImageApprovalService(GlazionDbContext db, IImageIngestionSer
         await IndexJobs.EnqueueUpsertAsync(db, asset.Id, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
         logger.LogInformation("Image {ImageId} approved by {AdminId} (sourceVersion {SourceVersion}); index sync queued", asset.Id, adminId, asset.SourceVersion);
+        await CalculateMissingChemistryAsync(asset, adminId, cancellationToken);
         return new ApprovalOutcome(true, 204, null);
+    }
+
+    /// <summary>
+    /// The recipe's chemistry, calculated the first time one of its photos is approved without it. Calculating pins
+    /// every photo of the recipe to the result and re-indexes the approved ones. Materials that can't be resolved
+    /// leave the photo waiting for chemistry, as before; the approval stands either way.
+    /// </summary>
+    private async Task CalculateMissingChemistryAsync(ImageAsset asset, Guid adminId, CancellationToken cancellationToken)
+    {
+        if (umf is null || asset.CalculationResultId is not null || asset.ChemistryStatus is not (ChemistryStatus.Pending or ChemistryStatus.Missing)) return;
+        var recipeId = asset.Recipes.OrderByDescending(x => x.Verified).ThenBy(x => x.CreatedAt).Select(x => (Guid?)x.RecipeId).FirstOrDefault();
+        var recipe = recipeId is null ? null : await db.Recipes.Include(x => x.BaseGlaze).SingleOrDefaultAsync(x => x.Id == recipeId, cancellationToken);
+        if (recipe is null) return;
+        try
+        {
+            var result = await umf.CalculateRecipeAsync(recipe, adminId, actorIsAdmin: true, cancellationToken);
+            logger.LogInformation("Recipe {RecipeId} chemistry calculated on approving image {ImageId}; {Count} images pinned", recipe.Id, asset.Id, result.ImagesRepinned);
+        }
+        catch (Glazion.Api.Contracts.ApiProblemException ex)
+        {
+            logger.LogWarning("Recipe {RecipeId} chemistry not calculated on approving image {ImageId}: {Code}", recipe.Id, asset.Id, ex.Code);
+        }
     }
 
     public async Task<ApprovalOutcome> RejectAsync(ImageAsset asset, Guid adminId, string? reason, CancellationToken cancellationToken)

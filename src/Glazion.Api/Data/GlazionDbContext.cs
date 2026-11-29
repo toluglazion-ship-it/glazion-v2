@@ -5,6 +5,27 @@ namespace Glazion.Api.Data;
 
 public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options) : DbContext(options)
 {
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        LinkNewUploadsToTheirTile();
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        LinkNewUploadsToTheirTile();
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    /// <summary>A new photo of a tile is linked to it (TileTaskPhotos), wherever it was made, so a tile reads its photos from one place.</summary>
+    private void LinkNewUploadsToTheirTile()
+    {
+        foreach (var upload in ChangeTracker.Entries<Upload>().Where(e => e.State == EntityState.Added).Select(e => e.Entity).ToList())
+            if (upload.TileTaskId is { } taskId && !upload.Tiles.Any(t => t.TileTaskId == taskId)
+                && !ChangeTracker.Entries<TileTaskPhoto>().Any(e => e.Entity.UploadId == upload.Id && e.Entity.TileTaskId == taskId))
+                TileTaskPhotos.Add(new TileTaskPhoto { TileTaskId = taskId, UploadId = upload.Id });
+    }
+
     public DbSet<AppUser> Users => Set<AppUser>();
     public DbSet<UserSession> Sessions => Set<UserSession>();
     public DbSet<CaptureCode> CaptureCodes => Set<CaptureCode>();
@@ -28,7 +49,12 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
     public DbSet<MaterialOverride> MaterialOverrides => Set<MaterialOverride>();
     public DbSet<TileTask> TileTasks => Set<TileTask>();
     public DbSet<TileTaskEvent> TileTaskEvents => Set<TileTaskEvent>();
+    public DbSet<TileTaskPhoto> TileTaskPhotos => Set<TileTaskPhoto>();
     public DbSet<AppSetting> AppSettings => Set<AppSetting>();
+    public DbSet<DeletedAccountArchive> DeletedAccountArchives => Set<DeletedAccountArchive>();
+    public DbSet<PasswordResetToken> PasswordResetTokens => Set<PasswordResetToken>();
+    public DbSet<EmailLog> EmailLogs => Set<EmailLog>();
+    public DbSet<AccountAuditEvent> AccountAuditEvents => Set<AccountAuditEvent>();
     public DbSet<Experiment> Experiments => Set<Experiment>();
     public DbSet<ExperimentStep> ExperimentSteps => Set<ExperimentStep>();
 
@@ -49,6 +75,8 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
             entity.HasIndex(x => new { x.Status, x.CreatedAt });
             entity.Property(x => x.ParticipantCode).HasMaxLength(8);
             entity.HasIndex(x => x.ParticipantCode).IsUnique();
+            entity.Property(x => x.LegalHoldReason).HasMaxLength(1000);
+            entity.HasIndex(x => x.DeletedAt);
         });
 
         modelBuilder.Entity<BaseGlaze>(entity =>
@@ -140,6 +168,10 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
             entity.HasOne(x => x.CaptureCode).WithMany(x => x.Uploads).HasForeignKey(x => x.CaptureCodeId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(x => x.Recipe).WithMany().HasForeignKey(x => x.RecipeId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(x => x.TileTask).WithMany(x => x.Uploads).HasForeignKey(x => x.TileTaskId).OnDelete(DeleteBehavior.SetNull);
+            entity.Property(x => x.ExtraClayBodies).HasDefaultValueSql("'{}'::text[]");
+            entity.HasIndex(x => x.SetId);
+            entity.Property(x => x.GlazeDefect).HasMaxLength(32);
+            entity.Property(x => x.DefectNote).HasMaxLength(Glazion.Api.Infrastructure.GlazeDefects.MaxNoteLength);
             entity.HasIndex(x => new { x.TileTaskId, x.CreatedAt });
         });
 
@@ -158,12 +190,22 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
             entity.HasOne(x => x.AssignedUser).WithMany().HasForeignKey(x => x.AssignedUserId).OnDelete(DeleteBehavior.Restrict);
         });
 
+        modelBuilder.Entity<TileTaskPhoto>(entity =>
+        {
+            entity.HasKey(x => new { x.TileTaskId, x.UploadId });
+            entity.HasIndex(x => x.UploadId);
+            entity.HasOne(x => x.TileTask).WithMany(x => x.Photos).HasForeignKey(x => x.TileTaskId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne(x => x.Upload).WithMany(x => x.Tiles).HasForeignKey(x => x.UploadId).OnDelete(DeleteBehavior.Cascade);
+        });
+
         modelBuilder.Entity<TileTaskEvent>(entity =>
         {
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Kind).HasConversion<string>().HasMaxLength(24);
             entity.Property(x => x.Note).HasMaxLength(500);
             entity.HasIndex(x => new { x.TileTaskId, x.At });
+            // The email job's queue: events not yet looked at.
+            entity.HasIndex(x => x.NotifiedAt).HasFilter("\"NotifiedAt\" IS NULL");
             entity.HasOne(x => x.TileTask).WithMany(x => x.Events).HasForeignKey(x => x.TileTaskId).OnDelete(DeleteBehavior.Cascade);
         });
 
@@ -218,6 +260,10 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
             entity.Property(x => x.QualityPolicyVersion).HasMaxLength(64);
             entity.Property(x => x.Atmosphere).HasMaxLength(32);
             entity.Property(x => x.ClayBody).HasMaxLength(32);
+            entity.Property(x => x.ExtraClayBodies).HasDefaultValueSql("'{}'::text[]");
+            entity.HasIndex(x => x.PhotoSetId);
+            entity.Property(x => x.GlazeDefect).HasMaxLength(32);
+            entity.Property(x => x.DefectNote).HasMaxLength(Glazion.Api.Infrastructure.GlazeDefects.MaxNoteLength);
             entity.Property(x => x.ConeMin).HasPrecision(6, 2);
             entity.Property(x => x.ConeMax).HasPrecision(6, 2);
             entity.Property(x => x.QualityReasonsJson).HasColumnType("jsonb");
@@ -385,7 +431,10 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
             entity.HasOne(x => x.BaseGlaze).WithMany().HasForeignKey(x => x.BaseGlazeId).OnDelete(DeleteBehavior.Restrict);
             entity.HasOne(x => x.Participant).WithMany().HasForeignKey(x => x.ParticipantUserId).OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(x => x.ParticipantUserId);
-            entity.ToTable(t => t.HasCheckConstraint("CK_Experiments_Cups", "\"CupCount\" BETWEEN 1 AND 20"));
+            entity.Property(x => x.Kind).HasMaxLength(16).IsRequired().HasDefaultValue("line");
+            entity.Property(x => x.BlendJson).HasColumnType("jsonb");
+            // A line blend has up to 20 cups; a triaxial of 15 rows has 120 and a quadriaxial of 10 by 10 has 100.
+            entity.ToTable(t => t.HasCheckConstraint("CK_Experiments_Cups", "\"CupCount\" BETWEEN 1 AND 200"));
         });
 
         modelBuilder.Entity<ExperimentStep>(entity =>
@@ -396,6 +445,41 @@ public sealed class GlazionDbContext(DbContextOptions<GlazionDbContext> options)
             entity.Property(x => x.CupsJson).HasColumnType("jsonb");
             entity.HasOne(x => x.Experiment).WithMany(x => x.Steps).HasForeignKey(x => x.ExperimentId).OnDelete(DeleteBehavior.Cascade);
             entity.HasIndex(x => new { x.ExperimentId, x.Ordinal }).IsUnique();
+        });
+
+        modelBuilder.Entity<AccountAuditEvent>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Kind).HasMaxLength(40).IsRequired();
+            entity.Property(x => x.Note).HasMaxLength(1000);
+            entity.HasIndex(x => new { x.UserId, x.At });
+        });
+
+        modelBuilder.Entity<EmailLog>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Kind).HasMaxLength(40).IsRequired();
+            entity.Property(x => x.Key).HasMaxLength(200).IsRequired();
+            entity.HasIndex(x => new { x.Kind, x.Key }).IsUnique();
+        });
+
+        modelBuilder.Entity<PasswordResetToken>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.TokenHash).HasMaxLength(64).IsRequired();
+            entity.HasIndex(x => x.TokenHash).IsUnique();
+            entity.HasIndex(x => x.UserId);
+        });
+
+        modelBuilder.Entity<DeletedAccountArchive>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Username).HasMaxLength(100).IsRequired();
+            entity.Property(x => x.DisplayName).HasMaxLength(200).IsRequired();
+            entity.Property(x => x.Email).HasMaxLength(320);
+            entity.Property(x => x.ParticipantCode).HasMaxLength(10);
+            entity.HasIndex(x => x.UserId).IsUnique();
+            entity.HasIndex(x => x.PurgeAfter);
         });
 
         modelBuilder.Entity<AppSetting>(entity =>

@@ -1,3 +1,4 @@
+using Glazion.Api.Email;
 using Glazion.Api.Domain;
 using Glazion.Api.Infrastructure;
 
@@ -17,11 +18,20 @@ public sealed record RegisterRequest(string DisplayName, string Username, string
 public sealed record RegisterResult(Guid UserId, AccountStatus AccountStatus);
 
 public sealed record CurrentUserDto(Guid Id, string Username, string? DisplayName, UserRole Role, AccountStatus AccountStatus, DateTimeOffset CreatedAt, string? Email, string? ParticipantCode);
-public sealed record UserDto(Guid Id, string Username, string? DisplayName, UserRole Role, AccountStatus AccountStatus, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string? Email, string? ParticipantCode);
+/// <param name="LegalHold">Held for a legal reason: nothing about the account is purged while on.</param>
+public sealed record UserDto(Guid Id, string Username, string? DisplayName, UserRole Role, AccountStatus AccountStatus, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string? Email, string? ParticipantCode,
+    bool LegalHold = false, string? LegalHoldReason = null);
 public sealed record CreateUserRequest(string Username, string Password, string? DisplayName, string? ParticipantCode, string? Email);
 public sealed record UpdateUserRequest(string? ParticipantCode, string? DisplayName);
 public sealed record SetStatusRequest(AccountStatus Status);
+/// <summary>confirmUsername: the username of the account being deleted, as the admin typed it to confirm.</summary>
+public sealed record AdminDeleteUserRequest(string? ConfirmUsername);
 public sealed record SetPasswordRequest(string? Password);
+/// <summary>App: where the person asked from (main, capture, admin or mobile), so the reset page can send them back there.</summary>
+public sealed record ForgotPasswordRequest(string? UsernameOrEmail, string? App = null);
+public sealed record ResetPasswordRequest(string? Token, string? Password);
+/// <summary>The caller's own password, asked again before their account is deleted.</summary>
+public sealed record DeleteAccountRequest(string? Password);
 public sealed record SetPasswordResponse(int SessionsEnded);
 
 /// <summary>
@@ -51,23 +61,44 @@ public sealed record CaptureContextDto(Guid CodeId, string MaskedSuffix, string?
 
 /// <summary>
 /// clayBody is additive: porcelain, stoneware or red_body (Ingestion:AllowedClayBodies). taskId: the tile task the photo is
-/// for; the task's recipe and clay body are used, and recipeId, recipeCode and clayBody may be left out (docs/features/tile-tasks.md).
+/// for; the task's recipe and clay body are used, and recipeId, recipeCode and clayBody may be left out (docs/tile-tasks.md).
 /// </summary>
 /// <summary>
 /// captureCodeId: the caller's capture code; it may be left out for a photo of a tile task (taskId), which anyone may
 /// take once the tile is marked done. back: the back of the tile with its code, sent alongside (optional).
 /// </summary>
+/// <summary>
+/// extraTaskIds: the other tiles of the same recipe in the same photo, placed beside the one in taskId (meeting
+/// 2026-11-17). The one photo then counts for each of them. taskId is the leftmost tile, extraTaskIds the rest left to right.
+/// </summary>
+/// <summary>
+/// setId: a new id (any UUID the app makes) shared by the photos of one recipe taken together (meeting 2026-11-18):
+/// the tiles side by side in one photo, and one tile on its own, front and back. At most one of each kind per set, all
+/// of the same recipe and sent by the same person. They are reviewed as one and show as one result.
+/// </summary>
 public sealed record CreateUploadRequest(Guid? CaptureCodeId, string? FileName, string? ContentType, long SizeBytes, string? Sha256, Guid? RecipeId, string? RecipeCode, string? ClayBody = null,
-    Guid? TaskId = null, UploadBackInput? Back = null);
+    Guid? TaskId = null, UploadBackInput? Back = null, IReadOnlyList<Guid>? ExtraTaskIds = null, Guid? SetId = null, string? GlazeDefect = null, string? DefectNote = null);
+/// <summary>
+/// glazeDefect: none, running, crazing, crawling, pinholing, shivering or blistering (GlazeDefects); left out, it stays.
+/// note: the defect note; left out it stays, blank clears it. At least one of the two.
+/// </summary>
+public sealed record SetGlazeDefectRequest(string? GlazeDefect, string? Note = null);
+/// <summary>The uploads to approve, each as Approve would (with its set). At most 200.</summary>
+public sealed record ApproveUploadsRequest(IReadOnlyList<Guid>? UploadIds);
+/// <summary>approved: the uploads approved, set partners included; skipped: the ones that could not be, and why.</summary>
+public sealed record ApproveUploadsResponse(IReadOnlyList<Guid> Approved, IReadOnlyList<SkippedUpload> Skipped);
+public sealed record SkippedUpload(Guid UploadId, string Reason);
 /// <summary>The back of the tile: its own file, presigned and stored next to the front.</summary>
 public sealed record UploadBackInput(string? FileName, string? ContentType, long SizeBytes);
 public sealed record UploadDto(Guid Id, UploadStatus Status, string ObjectKey, string FileName, string ContentType, long DeclaredSizeBytes, long? ActualSizeBytes,
     string? FailureReason, string? ReviewNote, DateTimeOffset CreatedAt, DateTimeOffset? UploadedAt, DateTimeOffset? CompletedAt, DateTimeOffset? ReviewedAt, Uri? DownloadUrl,
-    Guid? RecipeId, string? RecipeName, string? RecipeCode, Guid? ImageId, string? NextAction, Uri? ThumbnailUrl, string? ClayBody = null, Guid? TaskId = null, Uri? BackUrl = null);
+    Guid? RecipeId, string? RecipeName, string? RecipeCode, Guid? ImageId, string? NextAction, Uri? ThumbnailUrl, string? ClayBody = null, Guid? TaskId = null, Uri? BackUrl = null,
+    IReadOnlyList<string>? ClayBodies = null, Guid? SetId = null, string? GlazeDefect = null, string? DefectNote = null);
 /// <summary>owner: who took the photo. madeByUsername: who made the tile, when it was taken for a tile task. backUrl: the back of the tile.</summary>
 public sealed record AdminUploadDto(Guid Id, Guid OwnerUserId, string? OwnerUsername, Guid? CaptureCodeId, UploadStatus Status, string ObjectKey, string FileName, string ContentType,
     long DeclaredSizeBytes, long? ActualSizeBytes, string? FailureReason, string? ReviewNote, DateTimeOffset CreatedAt, DateTimeOffset? UploadedAt, DateTimeOffset? ReviewedAt, Uri? DownloadUrl,
-    Guid? RecipeId, string? RecipeName, string? RecipeCode, Guid? ImageId, QualityStatus? QualityStatus, Uri? ThumbnailUrl, string? ClayBody = null, Uri? BackUrl = null, string? MadeByUsername = null);
+    Guid? RecipeId, string? RecipeName, string? RecipeCode, Guid? ImageId, QualityStatus? QualityStatus, Uri? ThumbnailUrl, string? ClayBody = null, Uri? BackUrl = null, string? MadeByUsername = null,
+    IReadOnlyList<string>? ClayBodies = null, Guid? SetId = null, string? GlazeDefect = null, string? DefectNote = null);
 /// <summary>PresignDto.</summary>
 /// <summary>back: a second PUT for the back of the tile, when the upload has one.</summary>
 public sealed record PresignResponse(Guid UploadId, string Method, string Url, string ObjectKey, DateTimeOffset ExpiresAt, IReadOnlyDictionary<string, string> Headers,
@@ -116,7 +147,7 @@ public sealed record BackfillDerivativesResponse(int Enqueued);
 /// Records the clay body on existing images: the listed images, or every image of an import batch. With
 /// onlyIfMissing (the default) images that already have a clay body keep it.
 /// </summary>
-/// <remarks>Exactly one of imageIds, importBatchId or participantCode (P01: the images they uploaded plus those linked to their
+/// <remarks>Exactly one of imageIds, importBatchId or participantCode (P1: the images they uploaded plus those linked to their
 /// coded recipes). dryRun reports what would change without writing.</remarks>
 public sealed record SetClayBodyRequest(string? ClayBody, IReadOnlyList<Guid>? ImageIds, Guid? ImportBatchId, bool? OnlyIfMissing, string? ParticipantCode = null, bool? DryRun = null);
 public sealed record SetClayBodyResponse(string ClayBody, int Matched, int Updated, int ReindexQueued, bool DryRun = false);
@@ -163,7 +194,7 @@ public sealed record PromoteVariationRequest(string? Name, string? Description, 
 /// <summary>
 /// The Register base form in one step: register a new base (<c>base</c>) or use an existing one (<c>baseCode</c>), number
 /// its variations (e.g. + iron oxide at 1, 2 … 10%), and give them to a participant as tile tasks; or, with
-/// <c>experiment</c>, set up its cup experiment, one stage per colorant (docs/features/cup-experiments.md). All or nothing.
+/// <c>experiment</c>, set up its cup experiment, one stage per colorant (docs/cup-experiments.md). All or nothing.
 /// </summary>
 public sealed record RegisterBaseWithVariationsRequest(RegisterBaseGlazeRequest? Base, string? BaseCode, IReadOnlyList<RegisterVariationRequest>? Variations,
     AssignVariationsRequest? Assign, Experiments.BaseExperimentRequest? Experiment = null);

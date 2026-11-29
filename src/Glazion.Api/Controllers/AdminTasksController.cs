@@ -1,3 +1,4 @@
+using Glazion.Api.Email;
 using Glazion.Api.Contracts;
 using Glazion.Api.Data;
 using Glazion.Api.Domain;
@@ -10,7 +11,7 @@ using Microsoft.Extensions.Options;
 
 namespace Glazion.Api.Controllers;
 
-/// <summary>Tile tasks: who is making which recipe on which clay body, by when, and how far it has got (docs/features/tile-tasks.md).</summary>
+/// <summary>Tile tasks: who is making which recipe on which clay body, by when, and how far it has got (docs/tile-tasks.md).</summary>
 [ApiController]
 [Route("api/v2/admin/tasks")]
 [Authorize(Roles = "Admin")]
@@ -48,8 +49,12 @@ public sealed class AdminTasksController(GlazionDbContext db, TileTaskService ta
     /// skipped and listed, so sending the same request twice creates nothing new.
     /// </summary>
     [HttpPost]
-    public Task<AssignTileTasksResponse> Assign(AssignTileTasksRequest request, CancellationToken cancellationToken) =>
-        tasks.AssignAsync(request, User.GetUserId(), cancellationToken);
+    public async Task<AssignTileTasksResponse> Assign(AssignTileTasksRequest request, CancellationToken cancellationToken)
+    {
+        var result = await tasks.AssignAsync(request, User.GetUserId(), cancellationToken);
+        if (this.Notify() is { } notify && result.Created.Count > 0) await notify.SafelyAsync(() => notify.TasksAssignedAsync(result.Created, cancellationToken));
+        return result;
+    }
 
     /// <summary>Changes the due date or the note. Refused once the task is cancelled.</summary>
     [HttpPatch("{taskId:guid}")]
@@ -64,13 +69,18 @@ public sealed class AdminTasksController(GlazionDbContext db, TileTaskService ta
     public async Task<TileTaskDto> Reassign(Guid taskId, ReassignTileTaskRequest request, CancellationToken cancellationToken)
     {
         var result = await tasks.ReassignAsync([taskId], request.AssignedUserId, request.DueOn, request.Reason, request.Version, single: true, User.GetUserId(), cancellationToken);
+        if (this.Notify() is { } notify) await notify.SafelyAsync(() => notify.TasksAssignedAsync(result.Reassigned, cancellationToken));
         return result.Reassigned[0];
     }
 
     /// <summary>Moves several tasks at once (all of one participant's open tasks, say). Tasks that cannot move are listed with why.</summary>
     [HttpPost("reassign")]
-    public Task<ReassignTileTasksResponse> ReassignMany(ReassignTileTasksRequest request, CancellationToken cancellationToken) =>
-        tasks.ReassignAsync(request.TaskIds ?? [], request.AssignedUserId, request.DueOn, request.Reason, null, single: false, User.GetUserId(), cancellationToken);
+    public async Task<ReassignTileTasksResponse> ReassignMany(ReassignTileTasksRequest request, CancellationToken cancellationToken)
+    {
+        var result = await tasks.ReassignAsync(request.TaskIds ?? [], request.AssignedUserId, request.DueOn, request.Reason, null, single: false, User.GetUserId(), cancellationToken);
+        if (this.Notify() is { } notify && result.Reassigned.Count > 0) await notify.SafelyAsync(() => notify.TasksAssignedAsync(result.Reassigned, cancellationToken));
+        return result;
+    }
 
     /// <summary>Approves made tiles (stage Done) after checking them: each can then be fired and photographed. The rest are skipped, with why.</summary>
     [HttpPost("approve")]
@@ -79,8 +89,12 @@ public sealed class AdminTasksController(GlazionDbContext db, TileTaskService ta
 
     /// <summary>Sends made tiles back to their participant to make again, with a reason they see (required).</summary>
     [HttpPost("return")]
-    public Task<TileTaskBatchResponse> Return(ReviewTileTasksRequest request, CancellationToken cancellationToken) =>
-        tasks.ReturnAsync(request.TaskIds, request.Reason, User.GetUserId(), cancellationToken);
+    public async Task<TileTaskBatchResponse> Return(ReviewTileTasksRequest request, CancellationToken cancellationToken)
+    {
+        var result = await tasks.ReturnAsync(request.TaskIds, request.Reason, User.GetUserId(), cancellationToken);
+        if (this.Notify() is { } notify && result.Updated.Count > 0) await notify.SafelyAsync(() => notify.TilesReturnedAsync(result.Updated, request.Reason!.Trim(), cancellationToken));
+        return result;
+    }
 
     /// <summary>Withdraws (deletes) the task. Only while no photo of it is in review or approved; the tile can then be assigned again, or the task restored.</summary>
     [HttpPost("{taskId:guid}/cancel")]

@@ -13,7 +13,8 @@ using Microsoft.Extensions.Options;
 namespace Glazion.Api.Chat;
 
 /// <summary>What a tool gave back: JSON for the model, one line for the user, and sources to cite.</summary>
-public sealed record ToolOutcome(string ResultJson, ChatToolCallDto Call, IReadOnlyList<ChatSourceDto> Sources);
+/// <param name="ShowWhenFailed">A failure the user should see (search switched off); others are written for the model and not shown.</param>
+public sealed record ToolOutcome(string ResultJson, ChatToolCallDto Call, IReadOnlyList<ChatSourceDto> Sources, bool ShowWhenFailed = false);
 
 /// <summary>
 /// The chat's tools (@glazion/types ChatToolName). Each runs one of the API's own services as the signed-in user, with
@@ -32,11 +33,11 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
                 ["rows"] = ArrayOf(Object(new JsonObject { ["material"] = Str("Material name, e.g. Custer Feldspar"), ["amount"] = Num("Amount, usually percent or grams") }, "material", "amount"), "Recipe rows"),
                 ["cone"] = Str("Firing cone, e.g. 6 or 10 or 06, to check limits")
             }, "rows")),
-        new("search_recipe_images", "Find photos of fired test tiles whose chemistry and firing match a recipe. Give a stored recipe (recipeId or lab recipeCode such as A03-B2-009), or raw materials, or a UMF.",
+        new("search_recipe_images", "Find photos of fired test tiles whose chemistry and firing match a recipe. Give a stored recipe (recipeId or lab recipeCode such as U1-B2-9), or raw materials, or a UMF.",
             Schema(new JsonObject
             {
                 ["recipeId"] = Str("Stored recipe id"),
-                ["recipeCode"] = Str("Lab recipe code, e.g. P01-B1-001"),
+                ["recipeCode"] = Str("Lab recipe code, e.g. P1-B1-1"),
                 ["materials"] = ArrayOf(Object(new JsonObject { ["rawName"] = Str("Material name"), ["amount"] = Num("Amount in percent") }, "rawName", "amount"), "Raw recipe rows"),
                 ["umf"] = new JsonObject { ["type"] = "object", ["description"] = "UMF as oxide -> value, e.g. {\"SiO2\": 3.2, \"Al2O3\": 0.35}" },
                 ["coneMin"] = Num("Lowest cone"), ["coneMax"] = Num("Highest cone"),
@@ -60,10 +61,10 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
     private static readonly IReadOnlyList<ToolSpec> UserSpecs = Specs.Select(s => s.Name == "search_recipe_images"
         ? s with
         {
-            Description = "Find photos of fired test tiles that match a recipe. Give a stored recipe (recipeId or lab recipeCode such as A03-B2-009), or raw materials.",
+            Description = "Find photos of fired test tiles that match a recipe. Give a stored recipe (recipeId or lab recipeCode such as U1-B2-9), or raw materials.",
             Parameters = Without(s.Parameters, "umf")
         }
-        : s.Name == "get_recipe" ? s with { Description = "Look up a stored glaze recipe with its materials, additions and outcome notes." } : s).ToList();
+        : s.Name == "get_recipe" ? s with { Description = "Look up a stored glaze recipe with its materials and additions." } : s).ToList();
 
     private static JsonObject Without(JsonObject schema, string property)
     {
@@ -88,6 +89,13 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
                 "get_material" => GetMaterial(args),
                 _ => Failed(name, $"Unknown tool {name}.")
             };
+        }
+        catch (ApiProblemException ex) when (ex.Extensions.TryGetValue("resolutions", out var value) && value is IEnumerable<RowResolution> rows)
+        {
+            // Say which names didn't match, with the list's closest names, so the model can try again with them.
+            var unmatched = rows.Where(r => r.Status != "resolved")
+                .Select(r => $"'{r.RawName}'" + (r.Suggestions.Count > 0 ? $" (closest names: {string.Join(", ", r.Suggestions.Take(3))})" : "")).ToList();
+            return Failed(name, $"Not in the materials list: {string.Join("; ", unmatched)}. Use names exactly as the list has them and try again.");
         }
         catch (ApiProblemException ex) { return Failed(name, string.IsNullOrWhiteSpace(ex.Message) ? ex.Title : ex.Message); }
     }
@@ -122,7 +130,7 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
     private async Task<ToolOutcome> SearchImagesAsync(JsonObject args, SearchRequester requester, CancellationToken cancellationToken)
     {
         if (!features.Value.RecipeImageRetrieval)
-            return Failed("search_recipe_images", "Tile search is switched off at the moment.");
+            return Failed("search_recipe_images", "Tile search is switched off at the moment.") with { ShowWhenFailed = true };
         var recipeId = Guid.TryParse(Text(args, "recipeId"), out var id) ? id : (Guid?)null;
         var recipeCode = Text(args, "recipeCode");
         var materials = (args["materials"] as JsonArray ?? [])
@@ -141,19 +149,21 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
         // The assistant is told only what the user may see, so it can't explain the match by its chemistry either.
         var items = SearchVisibility.ForViewer(response, requester.IsAdmin).Items.Take(topK).ToList();
         var sources = items.Take(3).Select(i => new ChatSourceDto(i.ImageId.ToString(), "image",
-            $"Tile #{i.Rank}{(i.Source.RecipeCode is null ? "" : $" · {i.Source.RecipeCode}")}",
+            $"Tile #{i.Rank}{((i.Source.RecipeCode ?? i.Source.RecipeName) is { } label ? $" · {Tidy(label)}" : "")}",
             $"{Firing(i.Firing)}{(i.Tile.Surface is null ? "" : $", {i.Tile.Surface}")}{(i.Tile.ColourFamily is null ? "" : $", {i.Tile.ColourFamily}")} · {i.ConfidenceBand} match ({i.Score:0.00})")).ToList();
         var what = type switch { "recipe" => $"recipe {recipeCode ?? "selected"}", "raw_recipe" => "your recipe", _ => "the UMF" };
         return Done("search_recipe_images", new
         {
             searchId = response.SearchId,
-            results = items.Select(i => new
+            found = items.Count,
+            // Only the best three: they're what the app shows above the answer, and all the model should talk about.
+            results = items.Take(3).Select(i => new
             {
-                i.Rank, i.ImageId, score = Math.Round(i.Score, 3), confidence = i.ConfidenceBand, recipeCode = i.Source.RecipeCode,
+                i.Rank, i.ImageId, score = Math.Round(i.Score, 3), confidence = i.ConfidenceBand, recipeCode = i.Source.RecipeCode, recipeName = i.Source.RecipeName is null ? null : Tidy(i.Source.RecipeName),
                 firing = Firing(i.Firing), i.Tile.Surface, i.Tile.Opacity, i.Tile.ColourFamily, i.MatchedFields, i.Limitations
             }),
             warnings = response.Warnings,
-            note = "The app shows these tile photos beside your answer. Refer to them as Tile #rank with the recipe code; do not write image links or URLs."
+            note = "The app shows the photos of these three tiles above your answer, with a link to all the results. Say what you searched with, then the best tiles by Tile #rank and their recipe code or name, and what sets them apart. Don't repeat a firing they all share, and do not write image links or URLs."
         }, items.Count == 0 ? $"Searched tiles for {what}; nothing matched closely enough" : $"Found {items.Count} tile photo{(items.Count == 1 ? "" : "s")} matching {what}", sources, response.SearchId);
     }
 
@@ -165,9 +175,11 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
         else if (LabCode.NormalizeRecipe(Text(args, "code")) is { } code) recipe = await query.SingleOrDefaultAsync(x => x.Code == code, cancellationToken);
         else if (Text(args, "name") is { } name)
         {
-            var needle = name.ToLowerInvariant();
-            foreach (var candidate in await query.Where(x => x.Name.ToLower().Contains(needle)).OrderBy(x => x.Name).Take(20).ToListAsync(cancellationToken))
-                if (await search.CanUseRecipeAsync(candidate, requester, cancellationToken)) { recipe = candidate; break; }
+            // Imported names carry odd spacing ("Cobalt Carbonate   Ultrox"): compare with runs of spaces made one.
+            var needle = Squash(name);
+            var first = needle.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? needle;
+            foreach (var candidate in await query.Where(x => x.Name.ToLower().Contains(first)).OrderBy(x => x.Name).Take(200).ToListAsync(cancellationToken))
+                if (Squash(candidate.Name).Contains(needle, StringComparison.Ordinal) && await search.CanUseRecipeAsync(candidate, requester, cancellationToken)) { recipe = candidate; break; }
         }
         if (recipe is null || !await search.CanUseRecipeAsync(recipe, requester, cancellationToken))
             return Failed("get_recipe", "No recipe with that id, code or name is visible to you.");
@@ -177,11 +189,85 @@ public sealed class ChatTools(GlazionDbContext db, UmfCalculationService umf, Re
         var label = recipe.Code is null ? recipe.Name : $"{recipe.Code} {recipe.Name}";
         return Done("get_recipe", new
         {
-            recipe.Id, recipe.Code, recipe.Name, recipe.Description, baseGlaze = recipe.BaseGlaze?.Code, materials,
+            // Notes and the outcome are the lab's own: only an admin's chat is told them.
+            recipe.Id, recipe.Code, recipe.Name, description = requester.IsAdmin ? recipe.Description : null, baseGlaze = recipe.BaseGlaze?.Code, materials,
             additions = JsonNode.Parse(string.IsNullOrWhiteSpace(recipe.AdditionsJson) ? "[]" : recipe.AdditionsJson),
-            recipe.OutcomeNote, umf = snapshot is null || !requester.IsAdmin ? null : JsonNode.Parse(snapshot.UmfJson)
+            outcomeNote = requester.IsAdmin ? recipe.OutcomeNote : null, umf = snapshot is null || !requester.IsAdmin ? null : JsonNode.Parse(snapshot.UmfJson)
         }, $"Looked up recipe {label}",
         [new ChatSourceDto(recipe.Id.ToString(), "recipe", label, Trim(string.Join(", ", materials.Select(m => $"{m.Name} {m.Amount.ToString("0.##", CultureInfo.InvariantCulture)}")), 240))]);
+    }
+
+    private static string Squash(string text) => Tidy(text).ToLowerInvariant();
+
+    /// <summary>Runs of spaces made one, for showing an imported name.</summary>
+    private static string Tidy(string text) => string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        // The corpus writes cones as "∆6" (the increment sign), which the model mangles; the Greek capital delta reads the same.
+        .Replace('\u2206', '\u0394');
+
+    /// <summary>
+    /// A recipe as the model is told it up front (a question asked from a tile), so the answer never depends on the
+    /// model looking it up: its materials, additions and firing (the outcome note for admins only). Null when the requester can't see it.
+    /// </summary>
+    public async Task<(string Text, ChatSourceDto Source)?> RecipeBriefAsync(Guid recipeId, SearchRequester requester, CancellationToken cancellationToken)
+    {
+        var recipe = await db.Recipes.AsNoTracking().Include(x => x.BaseGlaze).SingleOrDefaultAsync(x => x.Id == recipeId, cancellationToken);
+        if (recipe is null || !await search.CanUseRecipeAsync(recipe, requester, cancellationToken)) return null;
+        var materials = MaterialRows(recipe.RecipeJson);
+        var label = recipe.Code is null ? Tidy(recipe.Name) : $"{recipe.Code} {recipe.Name}";
+        var parts = new List<string> { $"Its recipe, {label}: " + (materials.Count == 0 ? "materials not recorded" : string.Join(", ", materials.Select(m => $"{m.Name} {m.Amount.ToString("0.##", CultureInfo.InvariantCulture)}"))) + "." };
+        if (!string.IsNullOrWhiteSpace(recipe.AdditionsJson) && recipe.AdditionsJson.Trim() is not "[]" and not "") parts.Add($"Additions on top of the base: {recipe.AdditionsJson}.");
+        if (recipe.FiringCone is not null || recipe.FiringAtmosphere is not null) parts.Add($"Recorded firing: cone {recipe.FiringCone ?? "?"}{(recipe.FiringAtmosphere is null ? "" : ", " + recipe.FiringAtmosphere)}.");
+        if (requester.IsAdmin && !string.IsNullOrWhiteSpace(recipe.OutcomeNote)) parts.Add($"Outcome note: {recipe.OutcomeNote}.");
+        // The glaze defects its approved photos were recorded with (meeting 2026-11-22: "so the person knows this recipe runs").
+        var defects = await db.RecipeImages.AsNoTracking()
+            .Where(x => x.RecipeId == recipe.Id && x.Image.ApprovalStatus == ApprovalStatus.Approved && x.Image.GlazeDefect != null)
+            .Select(x => x.Image.GlazeDefect!).Distinct().ToListAsync(cancellationToken);
+        var shown = defects.Where(d => d != GlazeDefects.None).Order().ToList();
+        if (shown.Count > 0) parts.Add($"Its fired tiles were photographed with this glaze defect: {string.Join(", ", shown)}. Say so when it matters to the question.");
+        else if (defects.Count > 0) parts.Add("Its fired tiles were photographed with no glaze defect.");
+        if (ColourHint(materials) is { } hint) parts.Add(hint);
+        parts.Add("The recipe's name is the studio's label for its test series, not its colour: never describe the colour from the name.");
+        var source = new ChatSourceDto(recipe.Id.ToString(), "recipe", label, Trim(string.Join(", ", materials.Select(m => $"{m.Name} {m.Amount.ToString("0.##", CultureInfo.InvariantCulture)}")), 240));
+        return (string.Join(" ", parts), source);
+    }
+
+    /// <summary>What common colorants and opacifiers do in a glaze, matched on the material's name. First match wins.</summary>
+    private static readonly (string Match, string Effect, bool Opacifier)[] ColourEffects =
+    [
+        ("cobalt", "blue", false),
+        ("copper", "green in oxidation, red in reduction", false),
+        ("chrom", "green", false),
+        ("manganese", "purple to brown", false),
+        ("nickel", "brown to grey", false),
+        ("rutile", "tan and variegated (breaks blue over cobalt)", false),
+        ("ilmenite", "speckled brown", false),
+        ("iron", "amber to brown (pale green celadon in reduction)", false),
+        ("ochre", "amber to brown", false),
+        ("vanadium", "yellow", false),
+        ("praseodymium", "yellow", false),
+        ("ultrox", "white, opaque (an opacifier: makes colours pastel)", true),
+        ("zircopax", "white, opaque (an opacifier: makes colours pastel)", true),
+        ("superpax", "white, opaque (an opacifier: makes colours pastel)", true),
+        ("zircon", "white, opaque (an opacifier: makes colours pastel)", true),
+        ("tin oxide", "white, opaque (an opacifier)", true),
+        ("titanium", "cream and variegated, slightly opaque", true),
+    ];
+
+    /// <summary>"Colour from its colorants: Cobalt Carbonate 0.9 gives blue; Ultrox 9 gives white, opaque …". Null when it has none.</summary>
+    private static string? ColourHint(IReadOnlyList<(string Name, double Amount)> materials)
+    {
+        var found = materials
+            .Select(m => (m.Name, m.Amount, effect: ColourEffects.FirstOrDefault(e => m.Name.Contains(e.Match, StringComparison.OrdinalIgnoreCase))))
+            .Where(x => x.effect.Match is not null && x.Amount > 0)
+            .ToList();
+        var stains = materials.Where(m => m.Name.Contains("stain", StringComparison.OrdinalIgnoreCase) && m.Amount > 0).ToList();
+        if (found.Count == 0 && stains.Count == 0) return null;
+        var lines = found.Select(x => $"{x.Name} {x.Amount.ToString("0.##", CultureInfo.InvariantCulture)} gives {x.effect.Effect}")
+            .Concat(stains.Select(s => $"{s.Name} {s.Amount.ToString("0.##", CultureInfo.InvariantCulture)} is a stain: its colour is in its name"));
+        var colours = found.Where(x => !x.effect.Opacifier).Select(x => x.effect.Effect).ToList();
+        var opaque = found.Any(x => x.effect.Opacifier);
+        var overall = colours.Count == 0 ? "" : $" So expect {(opaque ? "an opaque, paler " : "")}{string.Join(" with ", colours)}.";
+        return $"Colour from its colorants: {string.Join("; ", lines)}.{overall}";
     }
 
     private async Task<ToolOutcome> GetUploadsAsync(JsonObject args, SearchRequester requester, CancellationToken cancellationToken)

@@ -1,3 +1,4 @@
+using Glazion.Api.Email;
 using System.Text.Json;
 using Glazion.Api.Chemistry;
 using Glazion.Api.Contracts;
@@ -37,7 +38,8 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     [HttpGet("users")]
     public Task<PagedResult<UserDto>> Users([FromQuery] string? cursor, [FromQuery] int? pageSize, [FromQuery] AccountStatus? status, [FromQuery] string? search, CancellationToken cancellationToken)
     {
-        var query = db.Users.AsNoTracking();
+        // Deleted accounts are listed apart (deleted-accounts), by who they were.
+        var query = db.Users.AsNoTracking().Where(x => x.DeletedAt == null);
         if (status is not null) query = query.Where(x => x.Status == status);
         if (!string.IsNullOrWhiteSpace(search))
         {
@@ -73,6 +75,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         await labCodes.AssignParticipantCodeAsync(user, string.IsNullOrWhiteSpace(request.ParticipantCode) ? await labCodes.NextParticipantCodeAsync(cancellationToken) : request.ParticipantCode, cancellationToken);
         db.Users.Add(user);
         await db.SaveChangesAsync(cancellationToken);
+        this.Notify()?.AccountCreatedByAdmin(user);
         return Created($"/api/v2/admin/users/{user.Id}", Views.User(user));
     }
 
@@ -82,13 +85,16 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     {
         if (!Enum.IsDefined(request.Status)) throw ApiProblems.Validation("status", "Unknown account status.");
         var user = await db.Users.SingleOrDefaultAsync(x => x.Id == userId, cancellationToken) ?? throw ApiProblems.NotFound("User");
+        if (user.DeletedAt is not null) throw Deleted();
         if (user.Id == User.GetUserId() && request.Status != AccountStatus.Active)
             throw ApiProblems.Conflict("cannot_change_own_status", "You cannot suspend or disable your own account.");
         if (user.Status == request.Status) return NoContent();
+        var approved = user.Status == AccountStatus.Pending && request.Status == AccountStatus.Active;
         user.Status = request.Status;
         user.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
         if (request.Status is AccountStatus.Suspended or AccountStatus.Disabled) await auth.RevokeAllAsync(user.Id, cancellationToken);
+        if (approved) this.Notify()?.AccountApproved(user);
         logger.LogInformation("User {UserId} status set to {Status} by {AdminId}", user.Id, request.Status, User.GetUserId());
         return NoContent();
     }
@@ -100,16 +106,20 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     [HttpPost("users/{userId:guid}/password")]
     public async Task<ActionResult<SetPasswordResponse>> SetPassword(Guid userId, SetPasswordRequest request, CancellationToken cancellationToken)
     {
+        if (await db.Users.AnyAsync(x => x.Id == userId && x.DeletedAt != null, cancellationToken)) throw Deleted();
         var ended = await auth.SetPasswordAsync(userId, request.Password, cancellationToken);
+        if (this.Notify() is { } notify && await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId, cancellationToken) is { } changed && userId != User.GetUserId())
+            notify.PasswordChanged(changed, byAdmin: true);
         logger.LogInformation("Password for user {UserId} set by {AdminId}; {Sessions} sessions ended", userId, User.GetUserId(), ended);
         return Ok(new SetPasswordResponse(ended));
     }
 
-    /// <summary>Participant code (A03) and display name. The participant code is set once and then fixed.</summary>
+    /// <summary>Participant code (U1) and display name. The participant code is set once and then fixed.</summary>
     [HttpPatch("users/{userId:guid}")]
     public async Task<ActionResult<UserDto>> UpdateUser(Guid userId, UpdateUserRequest request, CancellationToken cancellationToken)
     {
         var user = await db.Users.SingleOrDefaultAsync(x => x.Id == userId, cancellationToken) ?? throw ApiProblems.NotFound("User");
+        if (user.DeletedAt is not null) throw Deleted();
         if (!string.IsNullOrWhiteSpace(request.ParticipantCode)) await labCodes.AssignParticipantCodeAsync(user, request.ParticipantCode, cancellationToken);
         if (!string.IsNullOrWhiteSpace(request.DisplayName))
         {
@@ -120,6 +130,21 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         await db.SaveChangesAsync(cancellationToken);
         return Ok(Views.User(user));
     }
+
+    /// <summary>
+    /// Deletes someone's account, as they could from the app: they can't sign in again, and their work stays under
+    /// "Ada (deleted)". It moves to Users, Deleted, where it can be restored for the retention period.
+    /// confirmUsername must be the account's username, as typed in the admin's confirmation.
+    /// 409 cannot_delete_self, last_admin or account_deleted; 400 when the username doesn't match.
+    /// </summary>
+    [HttpPost("users/{userId:guid}/delete")]
+    public async Task<IActionResult> DeleteUser(Guid userId, AdminDeleteUserRequest request, CancellationToken cancellationToken)
+    {
+        await auth.DeleteByAdminAsync(userId, User.GetUserId(), request.ConfirmUsername, cancellationToken);
+        return NoContent();
+    }
+
+    private static ApiProblemException Deleted() => ApiProblems.Conflict("account_deleted", "This account is deleted. Restore it first (Users, Deleted).");
 
     // ---- Recipes ----
 
@@ -145,7 +170,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         }
         if (!string.IsNullOrWhiteSpace(baseCode))
         {
-            var code = baseCode.Trim().ToUpperInvariant();
+            var code = LabCode.BaseKey(baseCode);
             query = query.Where(x => x.BaseGlaze != null && x.BaseGlaze.Code == code);
         }
         var live = db.TileTasks.Where(t => t.CancelledAt == null);
@@ -211,13 +236,17 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
             recipe.Name = request.Name.Trim();
         }
         if (request.Description is not null) recipe.Description = request.Description.Trim();
+        var firingBefore = (recipe.FiringCone, recipe.FiringAtmosphere);
         if (request.Cone is not null || request.Atmosphere is not null) await labCodes.SetRecipeFiringAsync(recipe, new FiringInput(request.Cone, request.Atmosphere), cancellationToken);
         var additionsChanged = request.Additions is not null && await labCodes.SetAdditionsAsync(recipe, request.Additions, cancellationToken);
+        var mixChanged = additionsChanged || firingBefore != (recipe.FiringCone, recipe.FiringAtmosphere);
         if (request.IsActive is { } active) recipe.IsActive = active;
         recipe.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(cancellationToken);
         if (additionsChanged && await db.RecipeCalculationResults.AnyAsync(x => x.RecipeId == recipe.Id, cancellationToken))
             await RecalculateAsync(umf, [recipe], User.GetUserId(), cancellationToken);
+        // Anyone still to make it should look again before mixing.
+        if (mixChanged && this.Notify() is { } notify) await notify.SafelyAsync(() => notify.RecipeChangedAsync([recipe.Id], cancellationToken));
         return Ok(Views.Recipe(recipe));
     }
 
@@ -295,7 +324,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         return Created($"/api/v2/admin/base-glazes/{entity.Code}", await Views.BaseAsync(db, entity.Id, includeRecipes: false, cancellationToken));
     }
 
-    // ---- Base-glaze register and coded variations (docs/features/lab-code-naming.md) ----
+    // ---- Base-glaze register and coded variations (docs/lab-code-naming.md) ----
 
     [HttpPost("base-glazes")]
     public async Task<ActionResult<BaseGlazeResponse>> RegisterBase(RegisterBaseGlazeRequest request, CancellationToken cancellationToken)
@@ -303,7 +332,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         AppUser? owner = null;
         if (request.UserId is { } id) owner = await db.Users.SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
         else if (!string.IsNullOrWhiteSpace(request.ParticipantCode)) owner = await db.Users.SingleOrDefaultAsync(x => x.ParticipantCode == LabCode.NormalizeParticipant(request.ParticipantCode), cancellationToken);
-        if (owner is null) throw new ApiProblemException(400, "participant_not_found", "Participant not found", "Provide the participantCode (e.g. A03) or userId of an existing participant.");
+        if (owner is null) throw new ApiProblemException(400, "participant_not_found", "Participant not found", "Provide the participantCode (e.g. U1) or userId of an existing participant.");
         var entity = await labCodes.RegisterBaseAsync(owner, request.Name, request.Description, request.Formulation ?? [], request.DerivedFromBaseCode, request.ChangeNote, User.GetUserId(), cancellationToken,
             new FiringInput(request.Cone, request.Atmosphere));
         return Created($"/api/v2/admin/base-glazes/{entity.Code}", await Views.BaseAsync(db, entity.Id, includeRecipes: false, cancellationToken));
@@ -321,7 +350,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         // Deleted bases leave the register; deleted=true lists only them, to restore.
         var query = db.BaseGlazes.AsNoTracking().Where(x => deleted == true ? x.DeletedAt != null : x.DeletedAt == null);
         if (!string.IsNullOrWhiteSpace(participantCode)) query = query.Where(x => x.ParticipantCode == LabCode.NormalizeParticipant(participantCode));
-        var ordered = query.OrderBy(x => x.ParticipantCode).ThenBy(x => x.BaseNumber).ThenBy(x => x.Id);
+        var ordered = query.OrderBy(x => x.ParticipantCode.Length).ThenBy(x => x.ParticipantCode).ThenBy(x => x.BaseNumber).ThenBy(x => x.Id);
         if (Paging.Requested(cursor, pageSize))
             return Ok(await Paging.PageAsync(ordered.Select(x => x.Id), cursor, pageSize, ids => Views.BasesAsync(db, ids, cancellationToken), cancellationToken));
         var all = await ordered.Select(x => x.Id).Take(500).ToListAsync(cancellationToken);
@@ -331,7 +360,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     [HttpGet("base-glazes/{code}")]
     public async Task<ActionResult<BaseGlazeResponse>> BaseGlaze(string code, CancellationToken cancellationToken)
     {
-        var id = await db.BaseGlazes.AsNoTracking().Where(x => x.Code == code.Trim().ToUpperInvariant()).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(cancellationToken);
+        var id = await db.BaseGlazes.AsNoTracking().Where(x => x.Code == LabCode.BaseKey(code)).Select(x => (Guid?)x.Id).SingleOrDefaultAsync(cancellationToken);
         if (id is null) throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
         return Ok(await Views.BaseAsync(db, id.Value, includeRecipes: true, cancellationToken));
     }
@@ -345,11 +374,12 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     public async Task<ActionResult<UpdateBaseGlazeResponse>> UpdateBaseGlaze(string code, UpdateBaseGlazeRequest request, [FromServices] UmfCalculationService umf,
         CancellationToken cancellationToken)
     {
-        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == code.Trim().ToUpperInvariant(), cancellationToken)
+        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(code), cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
         if (baseGlaze.DeletedAt is not null) throw ApiProblems.Conflict("base_deleted", $"{baseGlaze.Code} is deleted. Restore it first.");
         var adminId = User.GetUserId();
         var from = baseGlaze.Code;
+        var mixBefore = (baseGlaze.FormulationJson, baseGlaze.Cone, baseGlaze.Atmosphere);
         if (!string.IsNullOrWhiteSpace(request.ParticipantCode)) await labCodes.MoveBaseAsync(baseGlaze, request.ParticipantCode, cancellationToken);
         if (baseGlaze.Code != from) logger.LogInformation("Admin {AdminId} gave base {From} to {Participant}: now {Code}", adminId, from, baseGlaze.ParticipantCode, baseGlaze.Code);
         var rebuilt = await labCodes.UpdateBaseAsync(baseGlaze, new BaseGlazeEdit(request.Name, request.Description, request.Formulation, request.ChangeNote, new FiringInput(request.Cone, request.Atmosphere)), adminId, cancellationToken);
@@ -360,6 +390,11 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         var failures = await RecalculateAsync(umf, rebuilt.Where(r => calculated.Contains(r.Id)), adminId, cancellationToken);
         logger.LogInformation("Admin {AdminId} edited base {Code}: {Rebuilt} variations rebuilt, {Recalculated} recalculated, {Failed} could not be", adminId, baseGlaze.Code,
             rebuilt.Count, calculated.Count - failures.Count, failures.Count);
+        // A new base recipe or firing changes every tile of the base: those still to make them should look again.
+        if (rebuilt.Count > 0 || mixBefore != (baseGlaze.FormulationJson, baseGlaze.Cone, baseGlaze.Atmosphere))
+            if (this.Notify() is { } notify)
+                await notify.SafelyAsync(async () => await notify.RecipeChangedAsync(
+                    await db.Recipes.Where(r => r.BaseGlazeId == baseGlaze.Id && r.DeletedAt == null).Select(r => r.Id).ToListAsync(cancellationToken), cancellationToken));
         return Ok(new UpdateBaseGlazeResponse(await Views.BaseAsync(db, baseGlaze.Id, includeRecipes: true, cancellationToken), rebuilt.Count, calculated.Count - failures.Count, failures));
     }
 
@@ -371,18 +406,39 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     [HttpDelete("base-glazes/{code}")]
     public async Task<ActionResult<BaseGlazeResponse>> DeleteBase(string code, CancellationToken cancellationToken, [FromQuery] bool keepPhotos = false)
     {
-        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == code.Trim().ToUpperInvariant(), cancellationToken)
+        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(code), cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
         await labCodes.DeleteBaseAsync(baseGlaze, User.GetUserId(), cancellationToken, keepPhotos);
         logger.LogInformation("Admin {AdminId} deleted base {Code} (keep photos: {KeepPhotos})", User.GetUserId(), baseGlaze.Code, keepPhotos);
         return Ok(await Views.BaseAsync(db, baseGlaze.Id, includeRecipes: true, cancellationToken));
     }
 
+    /// <summary>
+    /// Removes a deleted base for good, with its variations, their tiles and its cup experiments. 409 base_not_deleted
+    /// unless it was deleted first; 409 base_has_photos while anything in the library depends on it. Photos that never
+    /// reached the library (rejected, cancelled, failed, never finished) go with it, files included.
+    /// </summary>
+    [HttpDelete("base-glazes/{code}/permanently")]
+    public async Task<IActionResult> PurgeBase(string code, [FromServices] IR2ObjectStorage storage, CancellationToken cancellationToken)
+    {
+        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(code), cancellationToken)
+            ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
+        var files = await labCodes.PurgeBaseAsync(baseGlaze, cancellationToken);
+        // The records are gone; a file left behind only takes space, so a failure here is logged, not returned.
+        foreach (var key in files)
+        {
+            try { await storage.DeleteAsync(key, cancellationToken); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "Could not delete stored file {Key} of purged base {Code}", key, LabCode.BaseKey(code)); }
+        }
+        logger.LogWarning("Admin {AdminId} removed deleted base {Code} for good, with {Files} stored files of photos that never reached the library", User.GetUserId(), LabCode.BaseKey(code), files.Count);
+        return NoContent();
+    }
+
     /// <summary>Brings a deleted base back with the variations (and tiles) deleted along with it.</summary>
     [HttpPost("base-glazes/{code}/restore")]
     public async Task<ActionResult<BaseGlazeResponse>> RestoreBase(string code, CancellationToken cancellationToken)
     {
-        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == code.Trim().ToUpperInvariant(), cancellationToken)
+        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(code), cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
         await labCodes.RestoreBaseAsync(baseGlaze, User.GetUserId(), cancellationToken);
         return Ok(await Views.BaseAsync(db, baseGlaze.Id, includeRecipes: true, cancellationToken));
@@ -391,7 +447,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     [HttpPost("base-glazes/{code}/recipes")]
     public async Task<ActionResult<RecipeDto>> RegisterVariation(string code, RegisterVariationRequest request, CancellationToken cancellationToken)
     {
-        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == code.Trim().ToUpperInvariant(), cancellationToken)
+        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(code), cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
         var recipe = (await labCodes.RegisterVariationsAsync(baseGlaze, [new VariationInput(request.Name, request.Description, request.Additions ?? [], new FiringInput(request.Cone, request.Atmosphere))],
             baseGlaze.OwnerUserId, cancellationToken))[0];
@@ -405,7 +461,7 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
     [HttpPost("base-glazes/{code}/recipes/batch")]
     public async Task<ActionResult<IReadOnlyList<RecipeDto>>> RegisterVariations(string code, RegisterVariationsRequest request, CancellationToken cancellationToken)
     {
-        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == code.Trim().ToUpperInvariant(), cancellationToken)
+        var baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(code), cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {code} does not exist.");
         CaptureCode? captureCode = null;
         if (request.CaptureCodeId is { } codeId)
@@ -443,11 +499,11 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
             AppUser? owner = null;
             if (b.UserId is { } id) owner = await db.Users.SingleOrDefaultAsync(x => x.Id == id, cancellationToken);
             else if (!string.IsNullOrWhiteSpace(b.ParticipantCode)) owner = await db.Users.SingleOrDefaultAsync(x => x.ParticipantCode == LabCode.NormalizeParticipant(b.ParticipantCode), cancellationToken);
-            if (owner is null) throw new ApiProblemException(400, "participant_not_found", "Participant not found", "Provide the participantCode (e.g. A03) or userId of an existing participant.");
+            if (owner is null) throw new ApiProblemException(400, "participant_not_found", "Participant not found", "Provide the participantCode (e.g. U1) or userId of an existing participant.");
             baseGlaze = await labCodes.RegisterBaseAsync(owner, b.Name, b.Description, b.Formulation ?? [], b.DerivedFromBaseCode, b.ChangeNote, User.GetUserId(), cancellationToken,
                 new FiringInput(b.Cone, b.Atmosphere));
         }
-        else baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == request.BaseCode!.Trim().ToUpperInvariant(), cancellationToken)
+        else baseGlaze = await db.BaseGlazes.SingleOrDefaultAsync(x => x.Code == LabCode.BaseKey(request.BaseCode!), cancellationToken)
             ?? throw new ApiProblemException(404, "base_not_found", "Not found", $"Base {request.BaseCode} does not exist.");
 
         var recipes = variations.Count == 0 ? [] : await labCodes.RegisterVariationsAsync(baseGlaze, ToInputs(new RegisterVariationsRequest(variations, null)), baseGlaze.OwnerUserId, cancellationToken);
@@ -457,8 +513,14 @@ public sealed class AdminController(GlazionDbContext db, IPasswordService passwo
         ExperimentDto? experiment = null;
         if (request.Experiment is { } x)
             experiment = await experiments.CreateAsync(new CreateExperimentRequest(string.IsNullOrWhiteSpace(x.Name) ? (string.IsNullOrWhiteSpace(baseGlaze.Name) ? null : baseGlaze.Name) : x.Name,
-                baseGlaze.Code, x.ParticipantUserId, x.Cups, x.DryGrams, x.WaterGrams, x.TilesPerStep, x.ClayBodies, x.MinReserveGrams, x.Stages), User.GetUserId(), cancellationToken);
+                baseGlaze.Code, x.ParticipantUserId, x.Cups, x.DryGrams, x.WaterGrams, x.TilesPerStep, x.ClayBodies, x.MinReserveGrams, x.Stages, x.Blend), User.GetUserId(), cancellationToken);
         if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+        if (this.Notify() is { } notify)
+            await notify.SafelyAsync(async () =>
+            {
+                if (assigned is { Created.Count: > 0 }) await notify.TasksAssignedAsync(assigned.Created, cancellationToken);
+                if (experiment is not null) await notify.ExperimentAssignedAsync(experiment, cancellationToken);
+            });
 
         return StatusCode(201, new RegisterBaseWithVariationsResponse(await Views.BaseAsync(db, baseGlaze.Id, includeRecipes: false, cancellationToken),
             recipes.Select(r => Views.Recipe(r, baseGlaze.Code)).ToList(), assigned, experiment));

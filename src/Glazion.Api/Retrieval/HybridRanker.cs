@@ -137,7 +137,7 @@ public static class HybridRanker
     /// 1.00 exact cone + exact atmosphere; 0.85 cone within range + exact atmosphere; 0.60 compatible cone + unknown
     /// atmosphere; 0.30 conflicting atmosphere or out-of-range cone; 0.00 is reserved for hard-filter incompatibility,
     /// which never reaches the ranker because hard filters remove those candidates.
-    /// Extensions for cases the table does not list are documented in docs/architecture/recipe-to-image/04-search.md §4.2.
+    /// Extensions for cases the table does not list are documented in docs/recipe-to-image/04-search.md §4.2.
     /// </summary>
     /// <summary>Cones apart, from a lower cone to a higher one. There is no cone 0, so 01 (-1) and 1 are one apart.</summary>
     public static decimal ConeSteps(decimal low, decimal high) => low < 0 && high > 0 ? high - low - 1 : high - low;

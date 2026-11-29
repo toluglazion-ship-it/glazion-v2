@@ -14,21 +14,21 @@ public sealed class AdminImageFilterTests
     private sealed record Seeded(GlazionDbContext Db, ImageAsset Uploaded, ImageAsset NoStain, ImageAsset Glazy, Guid NoStainBatch);
 
     /// <summary>
-    /// P01's upload (cone 6, porcelain, thumbnail, recipe P01-B1-001); a NO STAIN import for A03 (cone 06,
-    /// stoneware, recipe A03-B2-009); a Glazy import with no clay body or cone.
+    /// P01's upload (cone 6, porcelain, thumbnail, recipe P1-B1-1); a NO STAIN import for A03 (cone 06,
+    /// stoneware, recipe A3-B2-9); a Glazy import with no clay body or cone.
     /// </summary>
     private static async Task<Seeded> SeedAsync()
     {
         var db = new GlazionDbContext(new DbContextOptionsBuilder<GlazionDbContext>().UseInMemoryDatabase("admin-images-" + Guid.NewGuid()).Options);
-        var p01 = new AppUser { Id = Guid.NewGuid(), Username = "pilot_p01", ParticipantCode = "P01", Role = UserRole.User };
+        var p01 = new AppUser { Id = Guid.NewGuid(), Username = "pilot_p01", ParticipantCode = "P1", Role = UserRole.User };
         var code = new CaptureCode { Id = Guid.NewGuid(), AssignedUserId = p01.Id, CodeHash = "h", MaskedSuffix = "ABCD" };
         var noStain = new ImportBatch { Id = Guid.NewGuid(), Name = "NO STAIN", CreatedBy = Guid.NewGuid() };
         var glazy = new ImportBatch { Id = Guid.NewGuid(), Name = "Glazy corpus", CreatedBy = Guid.NewGuid() };
         var upload = new Upload { Id = Guid.NewGuid(), OwnerUserId = p01.Id, CaptureCodeId = code.Id, ObjectKey = "u", OriginalFileName = "IMG_2041.jpg", ContentType = "image/jpeg" };
         var noStainRecord = new ImportRecord { Id = Guid.NewGuid(), BatchId = noStain.Id, ExternalRecordId = "NS-0117", ObjectKey = "k1", FileName = "ns_0117.jpg", DeclaredContentType = "image/jpeg" };
         var glazyRecord = new ImportRecord { Id = Guid.NewGuid(), BatchId = glazy.Id, ExternalRecordId = "glazy-555", ObjectKey = "k2", FileName = "g555.jpg", DeclaredContentType = "image/jpeg" };
-        var pink = new Recipe { Id = Guid.NewGuid(), Name = "Pink satin", Code = "P01-B1-001" };
-        var celadon = new Recipe { Id = Guid.NewGuid(), Name = "Celadon", Code = "A03-B2-009" };
+        var pink = new Recipe { Id = Guid.NewGuid(), Name = "Pink satin", Code = "P1-B1-1" };
+        var celadon = new Recipe { Id = Guid.NewGuid(), Name = "Celadon", Code = "A3-B2-9" };
         var glazyRecipe = new Recipe { Id = Guid.NewGuid(), Name = "Glazy 555", SourceType = RecipeSourceType.Imported };
         ImageAsset Asset(Guid? uploadId, Guid? recordId) => new()
         {
@@ -60,9 +60,9 @@ public sealed class AdminImageFilterTests
 
         Assert.Equal(Ids(s.Uploaded, s.NoStain, s.Glazy), await FindAsync(db, new()));
         Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(RecipeCode: "a03-b2-009")));          // full lab code, any case
-        Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(RecipeCode: "A03-B2")));              // prefix
-        Assert.Equal(Ids(s.Uploaded), await FindAsync(db, new(RecipeCode: "P01")));
-        Assert.Empty(await FindAsync(db, new(RecipeCode: "A03-B2-010")));
+        Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(RecipeCode: "A3-B2")));              // prefix
+        Assert.Equal(Ids(s.Uploaded), await FindAsync(db, new(RecipeCode: "P1")));
+        Assert.Empty(await FindAsync(db, new(RecipeCode: "A3-B2-10")));
         Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(ClayBody: "Stoneware")));
         Assert.Equal(Ids(s.Glazy), await FindAsync(db, new(ClayBody: "none")));
         Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(ImportBatchId: s.NoStainBatch)));
@@ -94,16 +94,16 @@ public sealed class AdminImageFilterTests
         var s = await SeedAsync();
         await using var db = s.Db;
 
-        Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(ClayBody: "stoneware", Cone: "06", RecipeCode: "A03")));
+        Assert.Equal(Ids(s.NoStain), await FindAsync(db, new(ClayBody: "stoneware", Cone: "06", RecipeCode: "A3")));
         Assert.Empty(await FindAsync(db, new(ClayBody: "porcelain", Cone: "06")));
-        Assert.Empty(await FindAsync(db, new(ParticipantCode: "P01", ImportBatchId: s.NoStainBatch)));
+        Assert.Empty(await FindAsync(db, new(ParticipantCode: "P1", ImportBatchId: s.NoStainBatch)));
     }
 
     [Theory]
     [InlineData("glass", null, null)]
     [InlineData(null, "hot", null)]
     [InlineData(null, "30", null)]
-    [InlineData(null, null, "P1")]
+    [InlineData(null, null, "P100")]
     public async Task Bad_filters_are_refused(string? clayBody, string? cone, string? participant)
     {
         var s = await SeedAsync();

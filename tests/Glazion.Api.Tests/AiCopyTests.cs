@@ -53,7 +53,7 @@ public sealed class AiCopyTests
 
         public async Task<Fixture> InitAsync()
         {
-            var recipe = new Recipe { Id = Guid.NewGuid(), Name = "B1 + 2% Cobalt Carbonate", Code = "P01-B1-002", AdditionsJson = """[{"rawName":"Cobalt Carbonate","amount":2,"unit":"%"}]""" };
+            var recipe = new Recipe { Id = Guid.NewGuid(), Name = "B1 + 2% Cobalt Carbonate", Code = "P1-B1-2", AdditionsJson = """[{"rawName":"Cobalt Carbonate","amount":2,"unit":"%"}]""" };
             Asset = new ImageAsset
             {
                 Id = Guid.NewGuid(), OriginalKey = "prod/originals/x.jpg", DeclaredContentType = "image/jpeg", TileVariantKey = "white",

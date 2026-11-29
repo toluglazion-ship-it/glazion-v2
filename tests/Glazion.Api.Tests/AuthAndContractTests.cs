@@ -40,6 +40,111 @@ public sealed class AuthServiceTests
     }
 
     [Fact]
+    public async Task Deleting_your_account_closes_it_and_ends_every_session_but_keeps_its_records_in_the_archive()
+    {
+        var user = await AddUserAsync("potter");
+        user.Email = "potter@example.com";
+        var conversation = new Conversation { Id = Guid.NewGuid(), OwnerUserId = user.Id, Title = "Crazing" };
+        var message = new ChatMessage { Id = Guid.NewGuid(), ConversationId = conversation.Id, Role = "assistant", Content = "Try more silica." };
+        var run = new SearchRun { Id = Guid.NewGuid(), RequesterUserId = user.Id, QueryType = "raw_recipe" };
+        _db.AddRange(conversation, message, run,
+            new ChatFeedback { Id = Guid.NewGuid(), MessageId = message.Id, UserId = user.Id, Feedback = "helpful" },
+            new SearchFeedback { Id = Guid.NewGuid(), SearchRunId = run.Id, ImageId = Guid.NewGuid(), RequesterUserId = user.Id, Feedback = "relevant" });
+        await _db.SaveChangesAsync();
+        var login = await Auth.LoginAsync("potter", "correct-horse", CancellationToken.None);
+
+        // The password is asked again, and a wrong one changes nothing.
+        Assert.Equal("validation_error", (await Assert.ThrowsAsync<ApiProblemException>(() => Auth.DeleteAccountAsync(user.Id, "wrong", CancellationToken.None))).Code);
+        Assert.Equal(1, await _db.Conversations.CountAsync());
+
+        await Auth.DeleteAccountAsync(user.Id, "correct-horse", CancellationToken.None);
+
+        var gone = await _db.Users.AsNoTracking().SingleAsync(x => x.Id == user.Id);
+        // Its names stay on its work, marked, so admins can still tell whose it was; the email goes.
+        Assert.Equal(("potter-deleted", "potter (deleted)", (string?)null, AccountStatus.Disabled), (gone.Username, gone.DisplayName, gone.Email, gone.Status));
+        Assert.NotNull(gone.DeletedAt);
+        // Everything it made is kept, so it can be restored (or handed to a court) for the retention period.
+        Assert.Equal((1, 1, 1, 1, 1), (await _db.Conversations.CountAsync(), await _db.ChatMessages.CountAsync(), await _db.ChatFeedback.CountAsync(), await _db.SearchRuns.CountAsync(), await _db.SearchFeedback.CountAsync()));
+        Assert.All(await _db.Sessions.Where(x => x.UserId == user.Id).ToListAsync(), s => Assert.NotNull(s.RevokedAt));
+        await Assert.ThrowsAsync<ApiProblemException>(() => Auth.LoginAsync("potter", "correct-horse", CancellationToken.None));
+        await Assert.ThrowsAsync<ApiProblemException>(() => Auth.RefreshAsync(login.Tokens.RefreshToken, CancellationToken.None));
+
+        // Who it was is kept apart in the archive for ten years.
+        var kept = await _db.DeletedAccountArchives.AsNoTracking().SingleAsync();
+        Assert.Equal((user.Id, "potter", "potter@example.com"), (kept.UserId, kept.Username, kept.Email));
+        Assert.Equal(kept.DeletedAt.AddYears(10), kept.PurgeAfter);
+        Assert.Equal("deleted", (await _db.AccountAuditEvents.SingleAsync()).Kind);
+    }
+
+    [Fact]
+    public async Task An_admin_deletes_an_account_only_with_its_username_typed_exactly()
+    {
+        var admin = await AddUserAsync("boss");
+        admin.Role = UserRole.Admin;
+        var ada = await AddUserAsync("ada");
+        ada.DisplayName = "Ada Potter";
+        ada.Email = "ada@example.com";
+        await _db.SaveChangesAsync();
+        var login = await Auth.LoginAsync("ada", "correct-horse", CancellationToken.None);
+
+        foreach (var typed in new[] { null, "", "Ada", "ada ", "adaa" }.Where(t => t?.Trim() != "ada"))
+            Assert.Equal("validation_error", (await Assert.ThrowsAsync<ApiProblemException>(() => Auth.DeleteByAdminAsync(ada.Id, admin.Id, typed, CancellationToken.None))).Code);
+        Assert.Null((await _db.Users.AsNoTracking().SingleAsync(x => x.Id == ada.Id)).DeletedAt);
+        Assert.Equal("cannot_delete_self", (await Assert.ThrowsAsync<ApiProblemException>(() => Auth.DeleteByAdminAsync(admin.Id, admin.Id, "boss", CancellationToken.None))).Code);
+
+        await Auth.DeleteByAdminAsync(ada.Id, admin.Id, "ada", CancellationToken.None);
+
+        var gone = await _db.Users.AsNoTracking().SingleAsync(x => x.Id == ada.Id);
+        Assert.Equal(("ada-deleted", "Ada Potter (deleted)", (string?)null, AccountStatus.Disabled), (gone.Username, gone.DisplayName, gone.Email, gone.Status));
+        Assert.All(await _db.Sessions.Where(x => x.UserId == ada.Id).ToListAsync(), s => Assert.NotNull(s.RevokedAt));
+        await Assert.ThrowsAsync<ApiProblemException>(() => Auth.RefreshAsync(login.Tokens.RefreshToken, CancellationToken.None));
+        var kept = await _db.DeletedAccountArchives.AsNoTracking().SingleAsync();
+        Assert.Equal(("ada", "Ada Potter", "ada@example.com"), (kept.Username, kept.DisplayName, kept.Email));
+        var history = await _db.AccountAuditEvents.SingleAsync();
+        Assert.Equal(("deleted", admin.Id, "Deleted by @boss"), (history.Kind, history.ActorUserId, history.Note));
+        Assert.Equal("account_deleted", (await Assert.ThrowsAsync<ApiProblemException>(() => Auth.DeleteByAdminAsync(ada.Id, admin.Id, "ada-deleted", CancellationToken.None))).Code);
+    }
+
+    [Fact]
+    public async Task A_second_deleted_account_with_the_same_username_gets_the_next_marked_name()
+    {
+        var admin = await AddUserAsync("boss");
+        admin.Role = UserRole.Admin;
+        var first = await AddUserAsync("ada");
+        await _db.SaveChangesAsync();
+        await Auth.DeleteByAdminAsync(first.Id, admin.Id, "ada", CancellationToken.None);
+        // The username is free again, so a new Ada signs up with it, and is deleted too.
+        var second = await AddUserAsync("ada");
+        await Auth.DeleteByAdminAsync(second.Id, admin.Id, "ada", CancellationToken.None);
+        Assert.Equal(["ada-deleted", "ada-deleted-2"], await _db.Users.Where(x => x.DeletedAt != null).OrderBy(x => x.DeletedAt).Select(x => x.Username).ToListAsync());
+        Assert.Equal("Ada (deleted)", AuthService.DeletedDisplayName("Ada"));
+        Assert.Equal("Ada (deleted)", AuthService.DeletedDisplayName("Ada (deleted)"));
+        Assert.Equal(160, AuthService.DeletedDisplayName(new string('x', 160)).Length);
+    }
+
+    [Fact]
+    public async Task An_admin_cannot_delete_the_last_other_active_admin()
+    {
+        var admin = await AddUserAsync("boss");
+        admin.Role = UserRole.Admin;
+        var other = await AddUserAsync("tolu");
+        other.Role = UserRole.Admin;
+        await _db.SaveChangesAsync();
+        // Another admin can go while one stays active.
+        await Auth.DeleteByAdminAsync(other.Id, admin.Id, "tolu", CancellationToken.None);
+        Assert.NotNull((await _db.Users.AsNoTracking().SingleAsync(x => x.Id == other.Id)).DeletedAt);
+    }
+
+    [Fact]
+    public async Task The_only_active_admin_cannot_delete_their_own_account()
+    {
+        var admin = await AddUserAsync("boss");
+        admin.Role = UserRole.Admin;
+        await _db.SaveChangesAsync();
+        Assert.Equal("last_admin", (await Assert.ThrowsAsync<ApiProblemException>(() => Auth.DeleteAccountAsync(admin.Id, "correct-horse", CancellationToken.None))).Code);
+    }
+
+    [Fact]
     public async Task An_admin_set_password_replaces_the_old_one_and_signs_the_user_out()
     {
         var user = await AddUserAsync("potter");

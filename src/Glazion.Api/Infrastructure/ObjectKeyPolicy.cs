@@ -43,7 +43,7 @@ public static partial class ObjectKeyPolicy
     public static string Display(Guid imageId, string tenantId = DefaultTenant) => $"{RootPrefix}/derivatives/{tenantId}/images/{imageId:D}/display.webp";
     public static string Thumbnail(Guid imageId, string tenantId = DefaultTenant) => $"{RootPrefix}/derivatives/{tenantId}/images/{imageId:D}/thumbnail.webp";
 
-    /// <summary>An AI copy of the image (docs/features/ai-copies.md), at display size and as a thumbnail. Kept beside the image's own derivatives.</summary>
+    /// <summary>An AI copy of the image (docs/ai-copies.md), at display size and as a thumbnail. Kept beside the image's own derivatives.</summary>
     public static string AiCopy(Guid imageId, Guid copyId, string tenantId = DefaultTenant) => $"{RootPrefix}/derivatives/{tenantId}/images/{imageId:D}/ai/{copyId:D}.webp";
     public static string AiCopyThumbnail(Guid imageId, Guid copyId, string tenantId = DefaultTenant) => $"{RootPrefix}/derivatives/{tenantId}/images/{imageId:D}/ai/{copyId:D}-thumbnail.webp";
 

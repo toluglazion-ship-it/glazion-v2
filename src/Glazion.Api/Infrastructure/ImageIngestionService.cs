@@ -35,7 +35,11 @@ public sealed class ImageIngestionService(GlazionDbContext db) : IImageIngestion
             DeclaredSha256 = Normalize(upload.DeclaredSha256),
             SizeBytes = stored.Size,
             ETag = stored.ETag,
-            ClayBody = upload.ClayBody
+            ClayBody = upload.ClayBody,
+            ExtraClayBodies = [.. upload.ExtraClayBodies],
+            PhotoSetId = upload.SetId,
+            GlazeDefect = upload.GlazeDefect,
+            DefectNote = upload.DefectNote
         };
         db.ImageAssets.Add(asset);
 

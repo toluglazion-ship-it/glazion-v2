@@ -6,7 +6,7 @@ namespace Glazion.Api.Infrastructure;
 
 /// <summary>
 /// Filters for GET /admin/images. Every filter is optional and they combine with AND.
-/// recipeCode is a full lab code (A03-B2-009) or a prefix of one (A03-B2, A03); clayBody "none" finds images without
+/// recipeCode is a full lab code (U1-B2-9) or a prefix of one (U1-B2, U1); clayBody "none" finds images without
 /// one; cone takes "06" or -6 for cone 06 and matches images whose recorded cone range includes it; q looks in file
 /// names, external record ids, recipe names and lab codes.
 /// </summary>
@@ -31,7 +31,9 @@ public static class AdminImageFilter
             if (LabCode.NormalizeRecipe(code) is { } full) query = query.Where(x => x.Recipes.Any(r => r.Recipe.Code == full));
             else
             {
-                var prefix = code.TrimEnd('-') + "-";
+                // A base (U01-B2 → U1-B2) or a participant (U01 → U1), written either way.
+                var part = code.TrimEnd('-');
+                var prefix = (LabCode.NormalizeBase(part) ?? LabCode.NormalizeParticipant(part)) + "-";
                 query = query.Where(x => x.Recipes.Any(r => r.Recipe.Code != null && r.Recipe.Code.StartsWith(prefix)));
             }
         }
@@ -39,7 +41,7 @@ public static class AdminImageFilter
         if (!string.IsNullOrWhiteSpace(filter.ClayBody))
         {
             if (string.Equals(filter.ClayBody.Trim(), NoClayBody, StringComparison.OrdinalIgnoreCase)) query = query.Where(x => x.ClayBody == null);
-            else if (ingestion.TryNormalizeClayBody(filter.ClayBody, out var clayBody)) query = query.Where(x => x.ClayBody == clayBody);
+            else if (ingestion.TryNormalizeClayBody(filter.ClayBody, out var clayBody)) query = query.Where(x => x.ClayBody == clayBody || x.ExtraClayBodies.Contains(clayBody!));
             else throw ApiProblems.Validation("clayBody", $"clayBody must be one of {string.Join(", ", ingestion.AllowedClayBodies)}, or '{NoClayBody}'.");
         }
 
@@ -57,10 +59,11 @@ public static class AdminImageFilter
         if (!string.IsNullOrWhiteSpace(filter.Q))
         {
             var term = filter.Q.Trim().ToLowerInvariant();
+            var code = LabCode.CodeSearchTerm(filter.Q);
             query = query.Where(x =>
                 (x.ImportRecord != null && (x.ImportRecord.FileName.ToLower().Contains(term) || x.ImportRecord.ExternalRecordId.ToLower().Contains(term)))
                 || (x.Upload != null && x.Upload.OriginalFileName != null && x.Upload.OriginalFileName.ToLower().Contains(term))
-                || x.Recipes.Any(r => r.Recipe.Name.ToLower().Contains(term) || (r.Recipe.Code != null && r.Recipe.Code.ToLower().Contains(term))));
+                || x.Recipes.Any(r => r.Recipe.Name.ToLower().Contains(term) || (r.Recipe.Code != null && r.Recipe.Code.ToLower().Contains(code))));
         }
         return query;
     }

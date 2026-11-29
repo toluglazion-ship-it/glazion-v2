@@ -31,9 +31,15 @@ public sealed class ChatService(GlazionDbContext db, IChatModelFactory models, I
         - Use the tools for anything numerical or account-specific: calculate_umf for chemistry, search_recipe_images to find
           photos of fired tiles, get_recipe for stored recipes, get_upload_status for the user's own uploads, get_material for
           a material's analysis. Never guess a UMF or invent a recipe, tile or upload.
-        - The app shows the tile photos from search_recipe_images beside your answer. Refer to a tile as "Tile #<rank>" with
-          its recipe code, and describe only the firing, surface and colour the tool returned. Never write image links,
-          image markdown or URLs for tiles, photos or uploads.
+        - The app shows photos of the best three tiles from search_recipe_images above your answer, with a link to all the
+          results. Refer to a tile as "Tile #<rank>" with its recipe code or name, talk about at most those three, and
+          describe only the firing, surface and colour the tool returned. Never write image links, image markdown or URLs
+          for tiles, photos or uploads.
+        - Asked for tiles by colour or look with no recipe ("show me blue tiles at cone 6"), don't ask for one: call
+          search_recipe_images with the raw materials of a typical recipe for that look at the cone and atmosphere they gave
+          (for blue at cone 6 oxidation: Custer Feldspar 40, Silica 30, Calcium Carbonate 20, EP Kaolin 10 and Cobalt
+          Carbonate 1; swap the colorant for other colours), and say which recipe you searched with. Use material names as the
+          materials list has them; if a name isn't found, retry with one of the closest names the tool gives.
         - If you are not sure, say so plainly and suggest a test tile or what to check next.
         - Never state that a glaze is food safe; only a lab leach test on the fired ware can show that.
 
@@ -122,7 +128,10 @@ public sealed class ChatService(GlazionDbContext db, IChatModelFactory models, I
         var model = models.Create();
         var conversation = await Owned(requester.UserId, conversationId).SingleOrDefaultAsync(cancellationToken) ?? throw NotFound();
         // Asked from a tile: the model is told which one (its recipe id included), the conversation shows only the question.
-        var context = tile is null ? null : TileContext(await TileAsync(requester, tile, cancellationToken));
+        var tileItem = tile is null ? null : await TileAsync(requester, tile, cancellationToken);
+        // Its recipe is given to the model with the question, not left for it to look up (it may not, or may get it wrong).
+        var tileRecipe = tileItem?.Source.RecipeId is { } tileRecipeId ? await tools.RecipeBriefAsync(tileRecipeId, requester, cancellationToken) : null;
+        var context = tileItem is null ? null : TileContext(tileItem, tileRecipe?.Text);
 
         var history = await db.ChatMessages.AsNoTracking().Where(x => x.ConversationId == conversationId)
             .OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id).Take(Math.Max(0, _options.HistoryMessages)).ToListAsync(cancellationToken);
@@ -143,6 +152,11 @@ public sealed class ChatService(GlazionDbContext db, IChatModelFactory models, I
         var toolCalls = new List<ChatToolCallDto>();
         var toolSources = new List<ChatSourceDto>();
         var anyToolSucceeded = false;
+        if (tileRecipe is { } given)
+        {
+            toolSources.Add(given.Source);
+            anyToolSucceeded = true;
+        }
         ModelReply reply = null!;
         string? answer = null;
         try
@@ -160,9 +174,13 @@ public sealed class ChatService(GlazionDbContext db, IChatModelFactory models, I
                 foreach (var call in reply.ToolCalls)
                 {
                     var outcome = await tools.RunAsync(call.Name, call.ArgumentsJson, requester, cancellationToken);
-                    toolCalls.Add(outcome.Call);
+                    var succeeded = !outcome.ResultJson.StartsWith("{\"error\"", StringComparison.Ordinal);
+                    // A step that failed isn't shown: its message was written for the model ("No recipe … visible to
+                    // you"), and the answer says what is missing in the user's terms.
+                    if (succeeded || outcome.ShowWhenFailed) toolCalls.Add(outcome.Call);
+                    else logger.LogInformation("Chat tool {Tool} failed: {Summary}", outcome.Call.Name, outcome.Call.Summary);
                     toolSources.AddRange(outcome.Sources);
-                    anyToolSucceeded |= !outcome.ResultJson.StartsWith("{\"error\"", StringComparison.Ordinal);
+                    anyToolSucceeded |= succeeded;
                     turns.Add(new("tool", outcome.ResultJson, ToolCallId: call.Id));
                 }
             }
@@ -206,14 +224,16 @@ public sealed class ChatService(GlazionDbContext db, IChatModelFactory models, I
     }
 
     /// <summary>What the model is told about a tile asked about from a search: its labels, firing and recipe, with the id for get_recipe.</summary>
-    private static string TileContext(SearchResultItem item)
+    private static string TileContext(SearchResultItem item, string? recipe)
     {
         var looks = string.Join(", ", new[] { item.Tile.ClayBody, item.Tile.Surface, item.Tile.Opacity, item.Tile.ColourFamily }.Where(x => !string.IsNullOrWhiteSpace(x)));
         var text = new StringBuilder($"The user's following message is about a fired test tile from their tile search ({(looks.Length == 0 ? "" : looks + ", ")}{ChatTools.Firing(item.Firing)}; {item.ConfidenceBand} match, {item.Score:0.00}). ");
         if (item.Source.RecipeId is { } recipeId)
         {
             var name = string.Join(" ", new[] { item.Source.RecipeCode, item.Source.RecipeName }.Where(x => !string.IsNullOrWhiteSpace(x)));
-            text.Append($"Its glaze is the stored recipe {(name.Length == 0 ? "" : name + " ")}with recipeId {recipeId:D}: look it up with get_recipe before answering. Never write the recipe id in your answer.");
+            text.Append(recipe is not null
+                ? $"{recipe} Answer from this recipe; don't look it up again. Never write a recipe id in your answer."
+                : $"Its glaze is the stored recipe {(name.Length == 0 ? "" : name + " ")}with recipeId {recipeId:D}: look it up with get_recipe before answering. Never write the recipe id in your answer.");
         }
         else text.Append("Its recipe is not shown to this user, so answer from the tile's firing and labels.");
         return text.ToString();

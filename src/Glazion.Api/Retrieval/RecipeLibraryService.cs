@@ -28,7 +28,7 @@ public sealed record RecipeChemistryDto(IReadOnlyDictionary<string, decimal> Umf
 
 /// <summary>backUrl: the back of the tile (its code), when it was photographed; shown beside the photo, never searched.</summary>
 public sealed record RecipePhotoDto(Guid ImageId, Uri DisplayUrl, Uri ThumbnailUrl, string TileVariant, decimal? ConeMin, decimal? ConeMax,
-    string? Atmosphere, string? ClayBody, bool Verified, Uri? BackUrl = null);
+    string? Atmosphere, string? ClayBody, bool Verified, Uri? BackUrl = null, IReadOnlyList<string>? ClayBodies = null, Guid? SetId = null, string? GlazeDefect = null, string? DefectNote = null);
 
 /// <summary>variationCount counts active recipes only; list them with GET /api/v2/recipes?baseCode={code}.</summary>
 public sealed record BaseGlazeSummaryDto(Guid Id, string Code, string Name, string Description, string ParticipantCode, int BaseNumber,
@@ -44,15 +44,18 @@ public sealed class RecipeLibraryService(GlazionDbContext db, IR2ObjectStorage s
         var query = db.Recipes.AsNoTracking().Include(x => x.BaseGlaze).Where(x => x.IsActive);
         if (!string.IsNullOrWhiteSpace(baseCode))
         {
-            var normalized = NormalizeBase(baseCode) ?? throw ApiProblems.Validation("baseCode", "A base code looks like P01-B1.");
+            var normalized = NormalizeBase(baseCode) ?? throw ApiProblems.Validation("baseCode", "A base code looks like P1-B1.");
             query = query.Where(x => x.BaseGlaze != null && x.BaseGlaze.Code == normalized);
         }
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLower();
-            query = query.Where(x => x.Name.ToLower().Contains(term) || (x.Code != null && x.Code.ToLower().Contains(term)));
+            var code = LabCode.CodeSearchTerm(search);
+            query = query.Where(x => x.Name.ToLower().Contains(term) || (x.Code != null && x.Code.ToLower().Contains(code)));
         }
-        var ordered = query.OrderBy(x => x.Code == null).ThenBy(x => x.Code).ThenBy(x => x.Name).ThenBy(x => x.Id);
+        // Coded recipes in number order (U1-B1-2 before U1-B1-10: codes have no zeros in front), then the rest by name.
+        var ordered = query.OrderBy(x => x.Code == null).ThenBy(x => x.BaseGlaze == null ? 0 : x.BaseGlaze.ParticipantCode.Length).ThenBy(x => x.BaseGlaze == null ? null : x.BaseGlaze.ParticipantCode)
+            .ThenBy(x => x.BaseGlaze == null ? 0 : x.BaseGlaze.BaseNumber).ThenBy(x => x.RecipeNumber).ThenBy(x => x.Name).ThenBy(x => x.Id);
         return Paging.PageAsync(ordered, cursor, pageSize, SummariesAsync, cancellationToken);
     }
 
@@ -76,9 +79,10 @@ public sealed class RecipeLibraryService(GlazionDbContext db, IR2ObjectStorage s
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLower();
-            query = query.Where(x => x.Name.ToLower().Contains(term) || x.Code.ToLower().Contains(term));
+            var code = LabCode.CodeSearchTerm(search);
+            query = query.Where(x => x.Name.ToLower().Contains(term) || x.Code.ToLower().Contains(code));
         }
-        var ordered = query.OrderBy(x => x.ParticipantCode).ThenBy(x => x.BaseNumber).ThenBy(x => x.Id);
+        var ordered = query.OrderBy(x => x.ParticipantCode.Length).ThenBy(x => x.ParticipantCode).ThenBy(x => x.BaseNumber).ThenBy(x => x.Id);
         return Paging.PageAsync(ordered, cursor, pageSize, BaseSummariesAsync, cancellationToken);
     }
 
@@ -99,14 +103,15 @@ public sealed class RecipeLibraryService(GlazionDbContext db, IR2ObjectStorage s
         var chemistry = snapshot is null ? null : new RecipeChemistryDto(
             JsonSerializer.Deserialize<Dictionary<string, decimal>>(snapshot.UmfJson, Json) ?? [], snapshot.CalculationProfile, snapshot.CalculationVersion, snapshot.CreatedAt);
 
-        var links = await VisiblePhotos(db.RecipeImages.Where(x => x.RecipeId == recipe.Id))
-            .Include(x => x.Image).OrderByDescending(x => x.Verified).ThenBy(x => x.CreatedAt).ToListAsync(cancellationToken);
+        var links = InSetOrder(await VisiblePhotos(db.RecipeImages.Where(x => x.RecipeId == recipe.Id))
+            .Include(x => x.Image).OrderByDescending(x => x.Verified).ThenBy(x => x.CreatedAt).ToListAsync(cancellationToken));
         var photos = new List<RecipePhotoDto>(links.Count);
         foreach (var link in links)
         {
             var (display, thumbnail) = await TilePhotoUrls.SignAsync(storage, link.Image, recipe.Code, cancellationToken);
             photos.Add(new RecipePhotoDto(link.ImageId, display, thumbnail, link.Image.TileVariantKey, link.Image.ConeMin, link.Image.ConeMax,
-                link.Image.Atmosphere, link.Image.ClayBody, link.Verified, await TilePhotoUrls.BackAsync(storage, link.Image, recipe.Code, cancellationToken)));
+                link.Image.Atmosphere, link.Image.ClayBody, link.Verified, await TilePhotoUrls.BackAsync(storage, link.Image, recipe.Code, cancellationToken),
+                link.Image.ClayBodies(), link.Image.PhotoSetId, link.Image.GlazeDefect, link.Image.DefectNote));
         }
 
         var additions = Rows(recipe.AdditionsJson);
@@ -120,7 +125,7 @@ public sealed class RecipeLibraryService(GlazionDbContext db, IR2ObjectStorage s
     {
         var ids = recipes.Select(x => x.Id).ToList();
         var links = await VisiblePhotos(db.RecipeImages.Where(x => ids.Contains(x.RecipeId))).Include(x => x.Image).ToListAsync();
-        var byRecipe = links.GroupBy(x => x.RecipeId).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.Verified).ThenBy(x => x.CreatedAt).ToList());
+        var byRecipe = links.GroupBy(x => x.RecipeId).ToDictionary(g => g.Key, g => InSetOrder(g.OrderByDescending(x => x.Verified).ThenBy(x => x.CreatedAt).ToList()));
         var result = new List<RecipeSummaryDto>(recipes.Count);
         foreach (var r in recipes)
         {
@@ -140,6 +145,14 @@ public sealed class RecipeLibraryService(GlazionDbContext db, IR2ObjectStorage s
         return bases.Select(b => new BaseGlazeSummaryDto(b.Id, b.Code, b.Name, b.Description, b.ParticipantCode, b.BaseNumber, Rows(b.FormulationJson),
             counts.GetValueOrDefault(b.Id), b.DerivedFromBase?.Code, b.ChangeNote, b.PromotedFromRecipe?.Code)).ToList();
     }
+
+    /// <summary>
+    /// The photos of a set next to each other, the tiles side by side first, then the single tile (meeting 2026-11-18);
+    /// sets and photos taken on their own keep the order given.
+    /// </summary>
+    internal static List<RecipeImage> InSetOrder(IReadOnlyList<RecipeImage> links) =>
+        links.Select((link, i) => (link, i)).GroupBy(x => x.link.Image.PhotoSetId ?? x.link.ImageId).OrderBy(g => g.Min(x => x.i))
+            .SelectMany(g => g.OrderByDescending(x => x.link.Image.ShowsSeveralTiles).ThenBy(x => x.i).Select(x => x.link)).ToList();
 
     /// <summary>The same photos search may return: approved and not failed on quality.</summary>
     private static IQueryable<RecipeImage> VisiblePhotos(IQueryable<RecipeImage> links) =>

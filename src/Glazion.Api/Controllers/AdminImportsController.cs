@@ -271,7 +271,7 @@ public sealed class AdminImportsController(GlazionDbContext db, IR2ObjectStorage
 public sealed class AdminImagesController(GlazionDbContext db, IR2ObjectStorage storage, ImageApprovalService approvals, IOptions<IngestionOptions> ingestionOptions, MatchCheckService matchCheck,
     AiCopyService aiCopies) : ControllerBase
 {
-    // ---- AI copies (docs/features/ai-copies.md) ----
+    // ---- AI copies (docs/ai-copies.md) ----
 
     /// <summary>The image's AI copies, newest first.</summary>
     [HttpGet("{imageId:guid}/ai-copies")]
@@ -396,8 +396,8 @@ public sealed class AdminImagesController(GlazionDbContext db, IR2ObjectStorage 
     }
 
     /// <summary>
-    /// Newest first, up to 200 per page. Filters combine: approval, quality, chemistry, recipeCode (A03-B2-009 or a
-    /// prefix such as A03-B2), clayBody (or "none"), importBatchId, participantCode, cone ("06" or 6), hasThumbnail,
+    /// Newest first, up to 200 per page. Filters combine: approval, quality, chemistry, recipeCode (U1-B2-9 or a
+    /// prefix such as U1-B2), clayBody (or "none"), importBatchId, participantCode, cone ("06" or 6), hasThumbnail,
     /// and q (file name, record id, recipe name or lab code).
     /// </summary>
     [HttpGet]

@@ -10,7 +10,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Glazion.Api.Controllers;
 
-/// <summary>The caller's own tile tasks, for the Capture app (docs/features/tile-tasks.md). Cancelled tasks are never shown.</summary>
+/// <summary>The caller's own tile tasks, for the Capture app (docs/tile-tasks.md). Cancelled tasks are never shown.</summary>
 [ApiController]
 [Route("api/v2/me/tasks")]
 [Authorize]
@@ -57,7 +57,7 @@ public sealed class MyTasksController(GlazionDbContext db, TileTaskService tasks
     {
         var ids = list.Select(t => t.RecipeId).Distinct().ToList();
         var byId = await db.Recipes.AsNoTracking().Include(r => r.BaseGlaze).Where(r => ids.Contains(r.Id)).ToDictionaryAsync(r => r.Id, cancellationToken);
-        // The recipe is shown only once they press Start: until then the admin may still change it.
-        return list.Select(t => t.Stage != TileTaskStage.Assigned && byId.TryGetValue(t.RecipeId, out var r) ? t with { Recipe = recipes.RecipeFor(r) } : t).ToList();
+        // The recipe is shown only once they press Start: until then the admin may still change it. Its notes stay with admins.
+        return list.Select(t => t.Stage != TileTaskStage.Assigned && byId.TryGetValue(t.RecipeId, out var r) ? t with { Recipe = User.IsAdmin() ? recipes.RecipeFor(r) : recipes.RecipeFor(r) with { Description = null } } : t).ToList();
     }
 }

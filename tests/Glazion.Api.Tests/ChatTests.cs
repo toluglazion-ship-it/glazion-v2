@@ -86,7 +86,8 @@ public sealed class ChatServiceTests
                 DeclaredContentType = "image/png", DeclaredSizeBytes = 1, TileVariantKey = "white", ConeMin = 6, ConeMax = 6, Atmosphere = "oxidation",
                 LabelsJson = """{"surface":"glossy","colourFamily":"blue"}""", QualityStatus = QualityStatus.Passed, ApprovalStatus = ApprovalStatus.Approved, SourceVersion = 2
             };
-            var recipe = new Recipe { Id = Guid.CreateVersion7(), Name = "Blue celadon", SourceType = RecipeSourceType.Imported, Code = recipeCode };
+            var recipe = new Recipe { Id = Guid.CreateVersion7(), Name = "Blue celadon", SourceType = RecipeSourceType.Imported, Code = recipeCode,
+                RecipeJson = """{"materials":[{"rawName":"Nepheline Syenite","amount":40},{"rawName":"Cobalt Carbonate","amount":1}]}""" };
             var snapshot = new RecipeCalculationResult { Id = Guid.CreateVersion7(), RecipeId = recipe.Id, CalculationProfile = ChemistrySchema.ProvidedUmfProfile, CalculationVersion = "import-1.0.0",
                 MaterialAnalysisVersion = "n/a", ChemistrySchemaVersion = ChemistrySchema.Version, InputHash = Guid.NewGuid().ToString("N"), UmfJson = BlueUmf };
             Db.Recipes.Add(recipe); Db.RecipeCalculationResults.Add(snapshot);
@@ -191,14 +192,14 @@ public sealed class ChatServiceTests
     public async Task A_regular_user_gets_no_stored_chemistry_and_the_model_keeps_the_matching_to_itself()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        await f.AddIndexedTileAsync("P01-B1-009");
+        await f.AddIndexedTileAsync("P1-B1-9");
         var model = new ScriptedModel(
-            Tool("get_recipe", new { code = "P01-B1-009" }),
+            Tool("get_recipe", new { code = "P1-B1-9" }),
             Text("It is a blue celadon."));
         var chat = f.Service(model);
         var conversation = await chat.CreateAsync(f.Potter.Id, null, CancellationToken.None);
 
-        await chat.SendAsync(f.AsPotter, conversation.Id, "What's the chemistry of P01-B1-009?", null, CancellationToken.None);
+        await chat.SendAsync(f.AsPotter, conversation.Id, "What's the chemistry of P1-B1-9?", null, CancellationToken.None);
 
         // The calculator stays (it works on the user's own recipe); search by UMF and a stored recipe's UMF don't.
         var tools = model.Requests[0].Tools;
@@ -213,7 +214,7 @@ public sealed class ChatServiceTests
     public async Task A_tile_search_links_its_results_and_cites_the_tiles()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var tile = await f.AddIndexedTileAsync("P01-B1-001");
+        var tile = await f.AddIndexedTileAsync("P1-B1-1");
         var chat = f.Service(new ScriptedModel(
             Tool("search_recipe_images", new { umf = JsonDocument.Parse(BlueUmf).RootElement, coneMin = 6, coneMax = 6, atmosphere = "oxidation" }),
             Text("Here is a close match fired at cone 6 in oxidation.")));
@@ -235,16 +236,16 @@ public sealed class ChatServiceTests
     public async Task Invented_image_links_are_removed_from_a_tile_answer_and_the_model_is_told_not_to_write_them()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var tile = await f.AddIndexedTileAsync("P01-B1-005");
+        var tile = await f.AddIndexedTileAsync("P1-B1-5");
         var model = new ScriptedModel(
             Tool("search_recipe_images", new { umf = JsonDocument.Parse(BlueUmf).RootElement }),
-            Text("Tile #1 · P01-B1-005 is the closest.\n\n![Tile 1](https://example.com/image1)\n\nSee [the photo](https://example.com/image1) or [Digitalfire](https://digitalfire.com/glossary/crazing)."));
+            Text("Tile #1 · P1-B1-5 is the closest.\n\n![Tile 1](https://example.com/image1)\n\nSee [the photo](https://example.com/image1) or [Digitalfire](https://digitalfire.com/glossary/crazing)."));
         var chat = f.Service(model);
         var conversation = await chat.CreateAsync(f.Potter.Id, null, CancellationToken.None);
 
         var reply = await chat.SendAsync(f.AsAdmin, conversation.Id, "Show me tiles like this UMF", null, CancellationToken.None);
 
-        Assert.Equal("Tile #1 · P01-B1-005 is the closest.\n\nSee the photo or [Digitalfire](https://digitalfire.com/glossary/crazing).", reply.AssistantMessage.Content);
+        Assert.Equal("Tile #1 · P1-B1-5 is the closest.\n\nSee the photo or [Digitalfire](https://digitalfire.com/glossary/crazing).", reply.AssistantMessage.Content);
         Assert.Equal((tile.Id.ToString(), "image"), (reply.AssistantMessage.Sources![0].Id, reply.AssistantMessage.Sources[0].Kind));
         Assert.Contains("Never write image links", model.Requests[0].Turns[0].Content);
         Assert.Contains("do not write image links", model.Requests[1].Turns.Last(t => t.Role == "tool").Content);
@@ -254,7 +255,7 @@ public sealed class ChatServiceTests
     public async Task A_tile_asked_about_from_a_search_reaches_the_model_with_its_recipe_but_the_conversation_shows_only_the_question()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var tile = await f.AddIndexedTileAsync("P01-B1-007");
+        var tile = await f.AddIndexedTileAsync("P1-B1-7");
         var recipeId = (await f.Db.RecipeImages.SingleAsync(x => x.ImageId == tile.Id)).RecipeId.ToString("D");
         var model = new ScriptedModel(
             Tool("search_recipe_images", new { umf = JsonDocument.Parse(BlueUmf).RootElement }), Text("Tile #1 is the closest."),
@@ -266,14 +267,18 @@ public sealed class ChatServiceTests
         var asked = await chat.SendAsync(f.AsAdmin, conversation.Id, "Tell me about this tile", new ChatTileRef(searchId, tile.Id), CancellationToken.None);
         await chat.SendAsync(f.AsAdmin, conversation.Id, "What cone was it?", null, CancellationToken.None);
 
-        // The tile goes to the model just before the question: labels, firing, and the recipe with its id for get_recipe
+        // The tile goes to the model just before the question: labels, firing, and the recipe itself, so the answer
+        // never depends on the model looking it up.
         var turns = model.Requests[2].Turns;
         Assert.Equal(("user", "Tell me about this tile"), (turns[^1].Role, turns[^1].Content));
         Assert.Equal("system", turns[^2].Role);
         Assert.Contains("glossy, blue, cone 6, oxidation", turns[^2].Content);
-        Assert.Contains($"P01-B1-007 Blue celadon with recipeId {recipeId}", turns[^2].Content);
+        Assert.Contains("Its recipe, P1-B1-7 Blue celadon: Nepheline Syenite 40, Cobalt Carbonate 1.", turns[^2].Content);
+        Assert.Contains("Colour from its colorants: Cobalt Carbonate 1 gives blue. So expect blue.", turns[^2].Content);
+        Assert.Contains(asked.AssistantMessage.Sources!, x => x.Kind == "recipe" && x.Id == recipeId);
+        Assert.Equal("high", asked.AssistantMessage.Confidence);
         // A follow-up still knows which tile it was
-        Assert.Contains(model.Requests[3].Turns, t => t.Role == "system" && t.Content!.Contains(recipeId));
+        Assert.Contains(model.Requests[3].Turns, t => t.Role == "system" && t.Content!.Contains("Its recipe, P1-B1-7"));
         // The user sees only what they wrote
         Assert.Equal("Tell me about this tile", asked.UserMessage.Content);
         var stored = await chat.GetAsync(f.Potter.Id, conversation.Id, CancellationToken.None);
@@ -284,7 +289,7 @@ public sealed class ChatServiceTests
     public async Task Only_a_tile_from_the_users_own_search_can_be_asked_about()
     {
         await using var f = new Fixture(); await f.InitAsync();
-        var tile = await f.AddIndexedTileAsync("P01-B1-008");
+        var tile = await f.AddIndexedTileAsync("P1-B1-8");
         var chat = f.Service(new ScriptedModel(Tool("search_recipe_images", new { umf = JsonDocument.Parse(BlueUmf).RootElement }), Text("Tile #1 is the closest.")) { Fallback = () => Text("Done.") });
         var conversation = await chat.CreateAsync(f.Potter.Id, null, CancellationToken.None);
         var searchId = (await chat.SendAsync(f.AsAdmin, conversation.Id, "Show me tiles like this UMF", null, CancellationToken.None)).AssistantMessage.ToolCalls![0].SearchId!.Value;
@@ -313,10 +318,10 @@ public sealed class ChatServiceTests
     {
         await using var f = new Fixture(); await f.InitAsync();
         f.Features.RecipeImageRetrieval = false;
-        var chat = f.Service(new ScriptedModel(Tool("search_recipe_images", new { recipeCode = "P01-B1-001" }), Text("Search isn't available yet.")));
+        var chat = f.Service(new ScriptedModel(Tool("search_recipe_images", new { recipeCode = "P1-B1-1" }), Text("Search isn't available yet.")));
         var conversation = await chat.CreateAsync(f.Potter.Id, null, CancellationToken.None);
 
-        var reply = await chat.SendAsync(f.AsPotter, conversation.Id, "Find tiles for P01-B1-001", null, CancellationToken.None);
+        var reply = await chat.SendAsync(f.AsPotter, conversation.Id, "Find tiles for P1-B1-1", null, CancellationToken.None);
 
         var call = Assert.Single(reply.AssistantMessage.ToolCalls!);
         Assert.Null(call.SearchId);

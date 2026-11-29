@@ -31,6 +31,8 @@ public sealed class SessionOptions
     /// <summary>Access-token lifetime. Short, because a refresh token renews it.</summary>
     public int AccessTokenMinutes { get; set; } = 60;
     public int RefreshTokenDays { get; set; } = 30;
+    /// <summary>How long a deleted account's identity stays in the archive before it is removed for good.</summary>
+    public int DeletedAccountRetentionYears { get; set; } = 10;
 }
 
 public sealed class IngestionOptions

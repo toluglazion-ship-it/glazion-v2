@@ -26,18 +26,27 @@ Built with .NET 10, ASP.NET Core and PostgreSQL (EF Core / Npgsql). Images are s
   photograph and record. See [lab code naming](docs/features/lab-code-naming.md).
 - **Base glazes and variations**: immutable, numbered recipes with firing (cone, atmosphere); a base locks once one
   of its tiles is approved or photographed.
-- **Cup experiments**: many recipes from a few cups of glaze, colorant stage by colorant stage, as Series or Fixed
-  amounts. See [cup experiments](docs/features/cup-experiments.md).
+- **Cup experiments**: many recipes from a few cups of glaze. A line blend adds colorants stage by stage, as Series or
+  Fixed amounts. A triaxial (triangle, three corners) or quadriaxial (square, four corners) blend mixes every cup fresh
+  from its corners: colorants added to the base, or base materials making up a share of the glaze (up to the whole
+  glaze), with later stages of a fixed colorant on top. Every cup gets its own recipe code at every stage.
+  See [cup experiments](docs/features/cup-experiments.md).
 - **Tile tasks**: recipes assigned to participants per clay body, marked done, checked by an admin and photographed.
   See [tile tasks](docs/features/tile-tasks.md).
 - **Uploads**: direct-to-R2 uploads through short-lived presigned URLs, server-side validation, derivatives and
   quality scoring, admin review.
-- **UMF calculator**: the shared chemistry engine, identical to the frontend's to 10 decimal places.
+- **UMF calculator**: the shared chemistry engine, identical to the frontend's to 10 decimal places. Each result says
+  whether every material has an oxide analysis, so a missing oxide (B₂O₃ above all) can be read as a true zero.
   See [UMF calculator](docs/features/umf-calculator.md).
 - **Recipe-to-image search**: search the approved corpus by materials, stored recipe or UMF, with explained scores
   and an honest "no reliable match". See [search](docs/architecture/recipe-to-image/04-search.md).
 - **Match check**: every search beside the tiles it suggested, for admins to verify matches.
   See [match check](docs/features/match-check.md).
+- **Accounts and deletion**: people can delete their own account, and admins can delete one too. The account's work
+  stays, marked "(deleted)"; who it was is archived for 10 years, so an admin can restore it, put it on legal hold or
+  export everything held about it.
+- **Email**: sign-up and approval notices, password reset links, task reminders and a daily admin summary, sent
+  through Resend. Without an API key nothing is sent and emails are only logged.
 - **Materials admin, AI copies and chat**: see [materials](docs/features/materials-admin.md),
   [AI copies](docs/features/ai-copies.md) and [chat](docs/features/chat.md).
 
@@ -51,7 +60,8 @@ Built with .NET 10, ASP.NET Core and PostgreSQL (EF Core / Npgsql). Images are s
 │   ├── Domain/                 entities
 │   ├── Data/                   EF Core context and migrations
 │   ├── Infrastructure/         lab codes, storage, auth and shared services
-│   ├── Tasks/  Experiments/    tile tasks and cup experiments
+│   ├── Accounts/  Email/       account deletion and archive; notifications and password reset
+│   ├── Tasks/  Experiments/    tile tasks and cup experiments (line blends, triaxial, quadriaxial)
 │   ├── Chemistry/              UMF calculator (with ChemistryData/)
 │   ├── Indexing/  Retrieval/   image indexing and recipe-to-image search
 │   └── Chat/                   assistant and its tools
@@ -100,6 +110,9 @@ commit real values.
 | `VectorIndex__*` | vector index provider (in-memory or Pinecone), see [Pinecone](docs/deploy/pinecone.md) |
 | `Features__RecipeImageRetrieval` | turns recipe-to-image search on or off |
 | `Worker__Enabled` | runs the background validation and indexing worker in this instance |
+| `Email__ApiKey`, `Email__From`, `Email__ReplyTo` | Resend API key and sender; leave the key empty to only log emails |
+| `Email__MainAppUrl`, `Email__CaptureAppUrl`, `Email__AdminAppUrl` | where the links in emails point |
+| `Email__Reminders`, `Email__DigestHourUtc` | task reminders and the hour (UTC) of the admins' daily summary |
 
 Clients never receive R2 credentials: they create an upload through the API, receive a scoped presigned `PUT`, upload
 directly to R2 and then call complete. The API verifies the object before accepting it.
@@ -111,7 +124,8 @@ The full contract the clients are built on is in [frontend contract](docs/api/fr
 
 Typical capture flow:
 
-1. Sign in: `POST /auth/login`, renew with `POST /auth/refresh`.
+1. Sign in: `POST /auth/login`, renew with `POST /auth/refresh`. A forgotten password is reset by email:
+   `POST /auth/forgot-password`, then `POST /auth/reset-password`.
 2. Admin registers a base glaze and its variations, or a cup experiment, and assigns tile tasks to a participant.
 3. The participant mixes and marks tiles done: `GET /me/tasks`, `POST /me/tasks/{id}/done`.
 4. Upload a photo: `POST /uploads` (with the tile's `recipeCode`), `POST /uploads/{id}/presign`, `PUT` to R2,

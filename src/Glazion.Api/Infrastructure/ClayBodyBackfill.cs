@@ -58,7 +58,7 @@ public static class ClayBodyBackfill
 
     /// <summary>
     /// A participant's images are the ones they uploaded plus the ones linked to their coded recipes
-    /// (P01-B3-007), which covers tiles that came in through an import batch on their behalf.
+    /// (P1-B3-7), which covers tiles that came in through an import batch on their behalf.
     /// </summary>
     public static IQueryable<ImageAsset> Select(GlazionDbContext db, Selector selector)
     {
@@ -74,7 +74,7 @@ public static class ClayBodyBackfill
     public static IQueryable<ImageAsset> ForParticipant(IQueryable<ImageAsset> query, string participantCode)
     {
         var code = LabCode.NormalizeParticipant(participantCode);
-        if (!LabCode.IsValidParticipant(code)) throw ApiProblems.Validation("participantCode", "Participant code must be a letter followed by two digits, e.g. P01.");
+        if (!LabCode.IsValidParticipant(code)) throw ApiProblems.Validation("participantCode", "Participant code must be a letter and a number from 1 to 99, e.g. P1.");
         var prefix = code + "-";
         return query.Where(x => (x.Upload != null && x.Upload.OwnerUser.ParticipantCode == code)
                                 || x.Recipes.Any(r => r.Recipe.Code != null && r.Recipe.Code.StartsWith(prefix)));
@@ -91,7 +91,7 @@ public static class ClayBodyBackfill
             groups.Add(new ImageSourceGroup("importBatch", b.Id.ToString("D"), $"{b.Name} ({b.SourceLabel}, {b.CreatedAt:yyyy-MM-dd})",
                 await images.CountAsync(cancellationToken), await images.CountAsync(x => x.ClayBody != null, cancellationToken)));
         }
-        var participants = await db.Users.AsNoTracking().Where(x => x.ParticipantCode != null).OrderBy(x => x.ParticipantCode).Select(x => new { x.ParticipantCode, x.Username }).ToListAsync(cancellationToken);
+        var participants = await db.Users.AsNoTracking().Where(x => x.ParticipantCode != null).OrderBy(x => x.ParticipantCode!.Length).ThenBy(x => x.ParticipantCode).Select(x => new { x.ParticipantCode, x.Username }).ToListAsync(cancellationToken);
         foreach (var p in participants)
         {
             var images = Select(db, new Selector(ParticipantCode: p.ParticipantCode));

@@ -7,7 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace Glazion.Api.Controllers;
 
 /// <summary>
-/// Material corrections and additions from the admin app (docs/features/materials-admin.md). The list everyone picks from is
+/// Material corrections and additions from the admin app (docs/materials-admin.md). The list everyone picks from is
 /// GET /api/v2/materials; these routes change what it holds.
 /// </summary>
 [ApiController]

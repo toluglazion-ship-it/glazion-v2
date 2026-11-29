@@ -9,7 +9,7 @@ using Microsoft.Extensions.Options;
 namespace Glazion.Api.Tasks;
 
 /// <summary>
-/// Tile tasks (docs/features/tile-tasks.md): an admin gives a participant a recipe to make on a clay body, usually by a date. The
+/// Tile tasks (docs/tile-tasks.md): an admin gives a participant a recipe to make on a clay body, usually by a date. The
 /// participant presses Start (which shows them the recipe and locks it), makes the tile and marks it done; an admin
 /// checks it and approves it for its photo (or returns it); once fired, anyone photographs it by its code, and the photo
 /// goes through the usual review. Reassigning moves a task not yet made to another participant, keeping its history.
@@ -41,7 +41,8 @@ public sealed class TileTaskService(GlazionDbContext db, IOptions<IngestionOptio
     public static IQueryable<Row> Rows(IQueryable<TileTask> tasks) => tasks.Select(t => new Row
     {
         Task = t,
-        Photo = t.Uploads.Where(u => u.CreatedAt >= t.AssignedAt && Sent.Contains(u.Status))
+        // Its own photos and the ones it shares with tiles taken alongside it (TileTaskPhotos).
+        Photo = t.Photos.Select(p => p.Upload).Where(u => u.CreatedAt >= t.AssignedAt && Sent.Contains(u.Status))
             .OrderByDescending(u => u.CreatedAt).Select(u => (UploadStatus?)u.Status).FirstOrDefault()
     });
 
@@ -115,8 +116,8 @@ public sealed class TileTaskService(GlazionDbContext db, IOptions<IngestionOptio
         var taskIds = rows.Select(r => r.Task.Id).ToList();
         var recipeIds = rows.Select(r => r.Task.RecipeId).Distinct().ToList();
         var recipes = await db.Recipes.AsNoTracking().Include(x => x.BaseGlaze).Where(x => recipeIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, cancellationToken);
-        var photos = (await db.Uploads.AsNoTracking().Where(u => u.TileTaskId != null && taskIds.Contains(u.TileTaskId.Value) && Sent.Contains(u.Status))
-                .Select(u => new { u.Id, TaskId = u.TileTaskId!.Value, u.Status, u.CreatedAt, u.ReviewNote, u.FailureReason }).ToListAsync(cancellationToken))
+        var photos = (await db.TileTaskPhotos.AsNoTracking().Where(p => taskIds.Contains(p.TileTaskId) && Sent.Contains(p.Upload.Status))
+                .Select(p => new { p.Upload.Id, TaskId = p.TileTaskId, p.Upload.Status, p.Upload.CreatedAt, p.Upload.ReviewNote, p.Upload.FailureReason }).ToListAsync(cancellationToken))
             .GroupBy(u => u.TaskId).ToDictionary(g => g.Key, g => g.OrderByDescending(u => u.CreatedAt).ToList());
         var events = withHistory
             ? await db.TileTaskEvents.AsNoTracking().Where(e => taskIds.Contains(e.TileTaskId)).OrderBy(e => e.At).ToListAsync(cancellationToken)
@@ -475,14 +476,17 @@ public sealed class TileTaskService(GlazionDbContext db, IOptions<IngestionOptio
     /// participant or admin, may then photograph it by its code. Without an id: the caller's task for the same recipe
     /// and clay body, so photos taken the old way (picking the recipe) still count, under the same rule.
     /// </summary>
-    public async Task<TileTask?> ForUploadAsync(Guid userId, Guid? taskId, Recipe? recipe, string? clayBody, DateTimeOffset now, CancellationToken cancellationToken)
+    /// <param name="setId">The photo set the photo is part of: a tile already in review through another photo of the same
+    /// set (the tiles together, or the porcelain on its own) may still be in this one.</param>
+    public async Task<TileTask?> ForUploadAsync(Guid userId, Guid? taskId, Recipe? recipe, string? clayBody, DateTimeOffset now, CancellationToken cancellationToken, Guid? setId = null)
     {
         Row? row;
         if (taskId is { } id)
         {
             row = await Rows(db.TileTasks.Where(t => t.Id == id && t.CancelledAt == null)).SingleOrDefaultAsync(cancellationToken)
                 ?? throw new ApiProblemException(400, "task_not_found", "Task not found", "This tile task does not exist, or it was cancelled.");
-            if (WhyNotPhotographable(row) is { } why) throw Refusal(why, null);
+            if (WhyNotPhotographable(row) is { } why && !(why == "in_review" && setId is not null && await InSetAsync(id, setId.Value, cancellationToken)))
+                throw Refusal(why, null);
             // The photo is of the task's recipe, loaded here so the upload links to it.
             row.Task.Recipe = await db.Recipes.Include(r => r.BaseGlaze).SingleAsync(r => r.Id == row.Task.RecipeId, cancellationToken);
             if (recipe is not null && recipe.Id != row.Task.RecipeId)
@@ -527,6 +531,10 @@ public sealed class TileTaskService(GlazionDbContext db, IOptions<IngestionOptio
             return new CaptureTileDto(t.Id, t.ClayBody, t.Stage, status, t.AssignedUsername, t.AssignedUserId == userId, t.DoneAt, t.RetakeReason);
         }).ToList();
     }
+
+    /// <summary>The tile is in review through a photo of this set.</summary>
+    private Task<bool> InSetAsync(Guid taskId, Guid setId, CancellationToken cancellationToken) =>
+        db.TileTaskPhotos.AnyAsync(p => p.TileTaskId == taskId && p.Upload.SetId == setId && Reviewing.Contains(p.Upload.Status), cancellationToken);
 
     /// <summary>A live task for this recipe with the caller lets them photograph it, as a capture-code assignment does.</summary>
     public Task<bool> HasLiveTaskAsync(Guid userId, Guid recipeId, CancellationToken cancellationToken) =>

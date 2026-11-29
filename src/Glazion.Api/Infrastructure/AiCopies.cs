@@ -11,7 +11,7 @@ using Microsoft.Extensions.Options;
 
 namespace Glazion.Api.Infrastructure;
 
-// AI copies (docs/features/ai-copies.md): the imported corpus's photos are not ours to show, so each can be remade by an image
+// AI copies (docs/ai-copies.md): the imported corpus's photos are not ours to show, so each can be remade by an image
 // model from the photo itself, the same glaze photographed afresh. An admin compares the copy with the original and
 // approves it; the approved copy is then what every app shows. Copies are made once and kept, never per request.
 

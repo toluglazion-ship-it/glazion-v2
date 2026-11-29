@@ -41,11 +41,14 @@ public sealed record UmfSkippedRow(int Index, string Reason, string? Material);
 /// <summary>
 /// POST /api/v2/umf/calculate, as agreed with the frontend (handoff API.md): materialsVersion, skippedRows and result
 /// (null when nothing could be calculated). Additive: the cone as normalised, that cone's target ranges, the UMF
-/// display groups, the CTE band, and the calculation versions.
+/// display groups, the CTE band, and the calculation versions. analysisComplete is true only when every row was used and
+/// every material in it has an oxide analysis, so an oxide missing from the UMF (B₂O₃ above all) is a confirmed zero;
+/// materialsWithoutAnalysis names the ones that stop it (stains, mostly), which the UMF leaves out.
 /// </summary>
 public sealed record UmfCalculateResponse(
     string MaterialsVersion, IReadOnlyList<UmfSkippedRow> SkippedRows, UmfResult? Result,
-    string? Cone, IReadOnlyList<GlazeLimit> Limits, IReadOnlyList<DisplayGroupResponse> DisplayGroups, string? CteBand, UmfVersions Versions);
+    string? Cone, IReadOnlyList<GlazeLimit> Limits, IReadOnlyList<DisplayGroupResponse> DisplayGroups, string? CteBand, UmfVersions Versions,
+    bool AnalysisComplete = false, IReadOnlyList<string>? MaterialsWithoutAnalysis = null);
 
 /// <summary>
 /// Same shape as Material in the client's types.ts (normaliseMaterials), plus, for the dropdown: hasAnalysis; source
@@ -92,6 +95,7 @@ public sealed class UmfCalculationService(GlazionDbContext db, ChemistryDataProv
         var skipped = new List<SkippedRow>();
         var calculated = GlazeChemistry.CalculateRecipe(rows, data, skipped);
         var cone = string.IsNullOrWhiteSpace(request.Cone) ? null : GlazeChemistry.NormaliseCone(request.Cone);
+        var without = calculated is null ? [] : Colourants.WithoutAnalysis(calculated.Lines, data);
         UmfResult? result = null;
         if (calculated is { Chem: var chem })
             result = new UmfResult(calculated.Lines, chem.Moles, chem.MolePct, chem.AnalysisPct, chem.Umf, chem.FluxSum, chem.Warnings, chem.Ratios, chem.Cte,
@@ -101,7 +105,9 @@ public sealed class UmfCalculationService(GlazionDbContext db, ChemistryDataProv
             cone is null ? [] : GlazeChemistry.LimitsForCone(data, cone),
             calculated is null ? [] : GlazeChemistry.DisplayGroups(calculated.Chem).Select(g => new DisplayGroupResponse(g.Key, g.Label, g.Oxides.Select(o => new OxideValue(o.Key, o.Value)).ToList())).ToList(),
             calculated is null ? null : GlazeChemistry.CteBand(calculated.Chem.Cte),
-            Versions(data));
+            Versions(data),
+            calculated is not null && skipped.Count == 0 && without.Count == 0,
+            without);
     }
 
     /// <summary>
